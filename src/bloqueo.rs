@@ -3,6 +3,7 @@
 //! El orden importa: primero se bloquea con el fondo ya preparado (memoria compartida, sin GPU)
 //! y recién después se arranca OpenGL, que es lo lento.
 
+use crate::acceso::Acceso;
 use crate::animado::{Acabado, Programas, Proyector};
 use crate::fondo::{self, Ajuste, Fondo};
 use crate::gl::{Gl, Lienzo};
@@ -10,7 +11,7 @@ use crate::interfaz::{self, Accion, Estado, Fase, Texturas, Vista};
 use crate::letras::Letras;
 use crate::musica::{self, LADO_CARATULA, Novedad};
 use crate::opciones::Opciones;
-use crate::piezas::Que;
+use crate::piezas::{self, Que};
 use crate::{SALIDA_SIN_BLOQUEO, SIN_VIDEO, pam, tema, vigia};
 use egui::{Event, PointerButton, RawInput, Rect, Vec2, pos2};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
@@ -130,7 +131,8 @@ struct App {
 }
 
 /// Bloquea hasta que se abra. Devuelve el código de salida del proceso.
-pub fn bloquear(probar: Option<Duration>) -> i32 {
+/// Con `acceso` no desbloquea nada: sirve para iniciar una sesión.
+pub fn bloquear(probar: Option<Duration>, acceso: Option<Acceso>) -> i32 {
     let inicio = Instant::now();
     let Ok(conexion) = Connection::connect_to_env() else {
         eprintln!("candado: no hay una sesión de Wayland");
@@ -188,7 +190,8 @@ pub fn bloquear(probar: Option<Duration>) -> i32 {
             mayus: false,
             despierto: false,
             colores: tema::Colores::leer(),
-            opciones: Opciones::leer(),
+            opciones: leer_opciones(acceso.as_ref()),
+            acceso,
             clima: tema::clima(),
             avisos: tema::avisos(),
             cancion: None,
@@ -239,10 +242,12 @@ pub fn bloquear(probar: Option<Duration>) -> i32 {
         }
     }).map(drop).map_err(drop));
     // `pkill -USR1 candado` abre, igual que con hyprlock: sirve desde una TTY si algo va mal.
-    fuente(match Signals::new(&[Signal::SIGUSR1]) {
-        Ok(s) => bucle.insert_source(s, |_, _, app: &mut App| app.abrir()).map(drop).map_err(drop),
-        Err(_) => Err(()),
-    });
+    if app.estado.acceso.is_none() {
+        fuente(match Signals::new(&[Signal::SIGUSR1]) {
+            Ok(s) => bucle.insert_source(s, |_, _, app: &mut App| app.abrir()).map(drop).map_err(drop),
+            Err(_) => Err(()),
+        });
+    }
     fuente(bucle.insert_source(Timer::from_duration(Duration::from_secs(1)), |_, _, app: &mut App| {
         app.cada_segundo();
         // Justo después de cada segundo, para que los del reloj no se salten ninguno.
@@ -272,6 +277,14 @@ pub fn bloquear(probar: Option<Duration>) -> i32 {
         app.arrancar_gl();
     }
     app.fin.unwrap_or(0)
+}
+
+fn leer_opciones(acceso: Option<&Acceso>) -> Opciones {
+    let mut o = Opciones::leer();
+    if let Some(a) = acceso {
+        piezas::para_entrar(&mut o.piezas, a.usuarios.len() > 1);
+    }
+    o
 }
 
 impl App {
@@ -614,8 +627,32 @@ impl App {
                     musica::mandar(&c.reproductor, orden);
                 }
             }
+            Some(Accion::Usuario(i)) => self.elegir_usuario(i),
+            Some(Accion::Sesion(i)) => self.elegir_sesion(i),
+            Some(Accion::Energia(que)) => {
+                if let Some(a) = &self.estado.acceso {
+                    (a.energia)(que);
+                }
+            }
             None => {}
         }
+    }
+
+    fn elegir_sesion(&mut self, i: usize) {
+        if let Some(a) = self.estado.acceso.as_mut().filter(|a| i < a.sesiones.len()) {
+            a.sesion = i;
+            self.redibujar();
+        }
+    }
+
+    fn elegir_usuario(&mut self, i: usize) {
+        let Some(a) = self.estado.acceso.as_mut().filter(|a| i < a.usuarios.len()) else { return };
+        if a.usuario != i {
+            (a.usuario, a.sesion) = (i, (a.ultima)(i));
+            self.borrar_clave();
+            self.estado.pasar_a(Fase::Escribiendo);
+        }
+        self.redibujar();
     }
 
     fn poner_cursor(&mut self, forma: Option<Shape>) {
@@ -663,6 +700,15 @@ impl App {
                 self.estado.pasar_a(Fase::Escribiendo);
                 self.estado.despierto = false;
             }
+            // Con flechas y tabulador, para quien no tenga el ratón a mano.
+            Keysym::Up | Keysym::Down if self.estado.acceso.is_some() => {
+                let a = self.estado.acceso.as_ref().map_or((0, 1), |a| (a.sesion, a.sesiones.len().max(1)));
+                return self.elegir_sesion((a.0 + if tecla.keysym == Keysym::Down { 1 } else { a.1 - 1 }) % a.1);
+            }
+            Keysym::Tab if self.estado.acceso.is_some() => {
+                let a = self.estado.acceso.as_ref().map_or((0, 1), |a| (a.usuario, a.usuarios.len().max(1)));
+                return self.elegir_usuario((a.0 + 1) % a.1);
+            }
             Keysym::BackSpace if ctrl => self.borrar_clave(),
             Keysym::BackSpace => {
                 self.clave.pop();
@@ -701,8 +747,13 @@ impl App {
         let clave = std::mem::replace(&mut self.clave, Zeroizing::new(String::with_capacity(LARGO_CLAVE)));
         let enviar = self.mensajes.clone();
         self.estado.pasar_a(Fase::Comprobando);
+        let entrar = self.estado.acceso.as_ref().map(|a| (a.entrar.clone(), a.usuario, a.sesion));
         std::thread::spawn(move || {
-            let _ = enviar.send(Mensaje::Clave(pam::comprobar(clave)));
+            let r = match entrar {
+                Some((entrar, usuario, sesion)) => entrar(usuario, sesion, clave),
+                None => pam::comprobar(clave),
+            };
+            let _ = enviar.send(Mensaje::Clave(r));
         });
         self.redibujar();
     }
@@ -760,6 +811,10 @@ impl App {
     }
 
     fn abrir(&mut self) {
+        if let Some(a) = &self.estado.acceso {
+            self.marca("dentro");
+            return (a.salir)();
+        }
         if let Some(b) = self.bloqueo.take() {
             b.unlock();
             // Sin esperar la respuesta, el compositor podría ver morir al cliente antes que el desbloqueo.
@@ -803,7 +858,10 @@ impl App {
     /// El tema o las opciones cambiaron con la pantalla ya bloqueada.
     fn releer(&mut self) {
         self.estado.colores = tema::Colores::leer();
-        let antes = std::mem::replace(&mut self.estado.opciones, Opciones::leer());
+        let antes = {
+            let nuevas = leer_opciones(self.estado.acceso.as_ref());
+            std::mem::replace(&mut self.estado.opciones, nuevas)
+        };
         let nombres = [self.estado.opciones.letra_reloj.clone(), self.estado.opciones.letra.clone()];
         if nombres != [antes.letra_reloj, antes.letra] {
             let enviar = self.mensajes.clone();

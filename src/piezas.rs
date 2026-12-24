@@ -14,6 +14,10 @@ pub enum Que {
     Avisos,
     Pista,
     Clave,
+    // Estas tres solo salen al iniciar sesión: no se guardan ni se eligen.
+    Usuario,
+    Sesion,
+    Energia,
 }
 
 /// Con su nombre en el archivo y en la ventana de opciones.
@@ -245,6 +249,17 @@ pub fn mover(piezas: &mut Vec<Pieza>, que: Que, zona: Zona, antes_de: usize) {
     if orden(piezas) == orden(&antes) {
         *piezas = antes; // no se movió: tampoco se separa nada
     }
+}
+
+/// Lo que cambia al iniciar sesión: arriba a la derecha, quién entra, a qué y los botones de apagar.
+/// Lo que necesita una sesión abierta no sale.
+pub fn para_entrar(piezas: &mut Vec<Pieza>, varios: bool) {
+    for p in piezas.iter_mut().filter(|p| matches!(p.que, Que::Musica | Que::Avisos | Que::Clima)) {
+        p.visible = false;
+    }
+    let nuevas = [(Que::Usuario, varios, false), (Que::Sesion, true, varios), (Que::Energia, true, true)];
+    let nuevas = nuevas.map(|(que, visible, junto)| Pieza { que, visible, zona: Zona::nueva(0, 2), junto, tamano: 100, tono: Tono::Tema, en_todos: false });
+    piezas.splice(0..0, nuevas);
 }
 
 #[cfg(test)]

@@ -145,6 +145,7 @@ impl Ventana {
                 despierto: false,
                 colores,
                 opciones: opciones.clone(),
+                acceso: None,
                 clima: tema::clima().or(Some(tema::Clima { icono: "\u{f0599}".into(), texto: "21° Despejado".into() })),
                 avisos: 3,
                 cancion: Some(Cancion { titulo: "Título de la canción".into(), artista: "Artista".into(), suena: true, ..Default::default() }),
@@ -315,7 +316,7 @@ impl Ventana {
                 ui.checkbox(&mut o.candado, "Dibujo del candado");
                 ui.checkbox(&mut o.campo_siempre, "Siempre a la vista");
             }
-            Que::Clima | Que::Avisos | Que::Pista => {}
+            Que::Clima | Que::Avisos | Que::Pista | Que::Usuario | Que::Sesion | Que::Energia => {}
         }
         let encabeza = {
             let p = *o.pieza(que);

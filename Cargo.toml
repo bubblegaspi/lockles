@@ -29,6 +29,9 @@ wayland-egl = "0.32"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 zeroize = { version = "1", features = ["std"] }
 
+[lib]
+name = "candado"
+
 [profile.release]
 incremental = true
 

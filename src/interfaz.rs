@@ -1,6 +1,7 @@
 //! Lo que se ve. `Estado` es común a todos los monitores; `Vista` guarda las animaciones de cada uno.
 
 use crate::musica::Cancion;
+use crate::acceso::{Acceso, Energia};
 use crate::letras::Letras;
 use crate::opciones::{Desenfocar, Forma, FormatoFecha, Opciones};
 use crate::piezas::{Pieza, Que, Tono, Zona};
@@ -34,6 +35,8 @@ pub struct Estado {
     pub despierto: bool,
     pub colores: Colores,
     pub opciones: Opciones,
+    /// Al iniciar sesión, entre qué se elige.
+    pub acceso: Option<Acceso>,
     pub clima: Option<Clima>,
     pub avisos: u64,
     pub cancion: Option<Cancion>,
@@ -51,6 +54,9 @@ pub enum Accion {
     Enviar,
     Despertar,
     Musica(&'static str),
+    Usuario(usize),
+    Sesion(usize),
+    Energia(Energia),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -83,6 +89,10 @@ pub struct Vista {
     hora: String,
     hora_previa: String,
     cambio: Option<Instant>,
+    /// La lista desplegada, dónde está lo que la abre y cuánto se ve.
+    lista: Option<(Que, Rect)>,
+    lista_abierta: bool,
+    lista_vista: f32,
     sombras: Sombras,
     /// Lo que dibuja el campo de contraseña, que tiene su propia caja y no lleva sombra.
     sin_sombra: Cell<(usize, usize)>,
@@ -234,19 +244,28 @@ fn fecha(formato: FormatoFecha) -> String {
     }
 }
 
-fn saludo(o: &Opciones) -> String {
+fn saludo(e: &Estado) -> String {
+    let o = &e.opciones;
     let saludo = match fecha_y_hora().tm_hour {
         6..=12 => "Buenos días",
         13..=20 => "Buenas tardes",
         _ => "Buenas noches",
     };
-    let nombre = if o.nombre.trim().is_empty() { usuario() } else { o.nombre.trim().to_owned() };
+    let nombre = match (&e.acceso, o.nombre.trim()) {
+        // El nombre elegido es el de quien puso las opciones: con más usuarios no sirve para todos.
+        (Some(a), propio) if propio.is_empty() || a.usuarios.len() > 1 => a.usuarios.get(a.usuario).cloned().unwrap_or_default(),
+        (_, "") => usuario(),
+        (_, propio) => propio.to_owned(),
+    };
     if nombre.is_empty() { saludo.into() } else { format!("{saludo}, {nombre}") }
 }
 
 /// El nombre de la sesión, con mayúscula.
 pub fn usuario() -> String {
-    let nombre = std::env::var("USER").unwrap_or_default();
+    con_mayuscula(&std::env::var("USER").unwrap_or_default())
+}
+
+pub fn con_mayuscula(nombre: &str) -> String {
     let mut letras = nombre.chars();
     letras.next().map_or_else(String::new, |c| c.to_uppercase().chain(letras).collect())
 }
@@ -268,6 +287,9 @@ impl Vista {
             hora: String::new(),
             hora_previa: String::new(),
             cambio: None,
+            lista: None,
+            lista_abierta: false,
+            lista_vista: 0.0,
             sombras: Sombras::default(),
             sin_sombra: Cell::default(),
             cajas: Vec::new(),
@@ -357,7 +379,7 @@ impl Vista {
                 }
             }
         }
-        if ui.interact(todo, ui.scope_id().with("fondo"), Sense::click()).clicked() {
+        if ui.interact(todo, ui.scope_id().with("fondo"), Sense::click()).clicked() && !std::mem::take(&mut self.lista_abierta) {
             accion = Some(Accion::Despertar);
         }
 
@@ -390,6 +412,12 @@ impl Vista {
             todas.filter(|(i, _)| !(desde..hasta).contains(i)).map(|(_, f)| f.clone()).collect()
         });
         p.set(debajo, self.sombras.de(ui.ctx(), formas, todo, k));
+        self.lista_abierta &= principal && !matches!(e.fase, Fase::Comprobando | Fase::Abriendo);
+        sigue |= seguir(&mut self.lista_vista, if self.lista_abierta { 1.0 } else { 0.0 }, dt, 18.0);
+        if let Some(orden) = self.desplegar(ui, e, k, visible) {
+            self.lista_abierta = false;
+            accion = Some(orden);
+        }
         sigue |= (t - self.nacida).as_secs_f32() < 2.0;
         Salida { sigue, accion, sobre_boton }
     }
@@ -408,6 +436,7 @@ impl Vista {
             Que::Frase => !o.frase.trim().is_empty() as u8 as f32,
             // Para quien no sabe qué hacer: tarda un poco en salir.
             Que::Pista => suave((espera - 1.2) / 0.8) * (1.0 - self.despierta) * if o.campo_siempre { 0.0 } else { 1.0 },
+            Que::Usuario | Que::Sesion | Que::Energia => e.acceso.is_some() as u8 as f32,
             Que::Reloj | Que::Fecha | Que::Saludo => 1.0,
         };
         propia * if pieza.en_todos && pieza.que != Que::Clave { 1.0 } else { self.foco }
@@ -490,6 +519,8 @@ impl Vista {
                 let (icono, texto) = icono_y_texto(p, c);
                 vec2(icono.size().x + 16.0 * c.k + texto.size().x, texto.size().y)
             }
+            Que::Usuario | Que::Sesion => vec2(elegido(p, c).size().x + 24.0 * c.k, 38.0 * c.k),
+            Que::Energia => vec2(BOTONES.len() as f32 * 44.0 - 14.0, 38.0) * c.k,
             _ => renglones(p, c).size(),
         }
     }
@@ -505,6 +536,11 @@ impl Vista {
                 }
             }
             Que::Clave => return self.capsula(ui, c, caja),
+            Que::Usuario | Que::Sesion => return (None, self.elegible(ui, c, caja), false),
+            Que::Energia => {
+                let (accion, encima) = energia(ui, c, caja);
+                return (accion, encima, false);
+            }
             Que::Clima | Que::Avisos => {
                 let (icono, texto) = icono_y_texto(&p, c);
                 p.galley(pos2(caja.left(), caja.center().y - icono.size().y / 2.0), icono, Color32::WHITE);
@@ -518,6 +554,63 @@ impl Vista {
             }
         }
         (None, false, false)
+    }
+
+    /// Quién entra o a qué sesión: al pulsarlo se despliega la lista, si hay de dónde elegir.
+    fn elegible(&mut self, ui: &mut Ui, c: &Pincel, caja: Rect) -> bool {
+        let p = ui.painter().clone();
+        let g = elegido(&p, c);
+        let varios = c.e.acceso.as_ref().is_some_and(|a| if c.pieza.que == Que::Sesion { a.sesiones.len() } else { a.usuarios.len() } > 1);
+        p.galley(pos2(caja.left(), caja.center().y - g.size().y / 2.0), g, Color32::WHITE);
+        if !varios {
+            return false;
+        }
+        let (punta, l) = (pos2(caja.right() - 6.0 * c.k, caja.center().y + 3.5 * c.k), 5.0 * c.k);
+        p.add(Shape::line(vec![punta - vec2(l, l), punta, punta + vec2(l, -l)], Stroke::new(2.0 * c.k, c.color(0.8))));
+        let r = ui.interact(caja.expand2(vec2(14.0, 4.0) * c.k), ui.scope_id().with(("elegible", c.pieza.que)), Sense::click());
+        if r.clicked() {
+            self.lista_abierta = !(self.lista_abierta && self.lista.is_some_and(|l| l.0 == c.pieza.que));
+        }
+        // Mientras está abierta sigue a lo que la abrió.
+        if r.clicked() || self.lista.is_some_and(|l| l.0 == c.pieza.que) {
+            self.lista = Some((c.pieza.que, caja));
+        }
+        r.hovered()
+    }
+
+    fn desplegar(&self, ui: &mut Ui, e: &Estado, k: f32, visible: f32) -> Option<Accion> {
+        let (que, caja) = self.lista.filter(|_| self.lista_vista > 0.0)?;
+        let a = e.acceso.as_ref()?;
+        let (nombres, puesto) = if que == Que::Sesion { (&a.sesiones, a.sesion) } else { (&a.usuarios, a.usuario) };
+        let (p, c) = (ui.painter().clone(), &e.colores);
+        let alfa = self.lista_vista * visible;
+        let filas: Vec<_> = nombres.iter().map(|n| una_linea(&p, n, FontId::proportional(18.0 * k), c.texto.gamma_multiply(alfa), 420.0 * k)).collect();
+        let (fila, aire) = (40.0 * k, 6.0 * k);
+        let ancho = filas.iter().map(|g| g.size().x).fold(0.0, f32::max) + 56.0 * k;
+        let arriba = caja.bottom() + 10.0 * k - (1.0 - self.lista_vista) * 8.0 * k;
+        let panel = Rect::from_min_size(pos2(caja.right() + 14.0 * k - ancho, arriba), vec2(ancho, fila * filas.len() as f32 + 2.0 * aire));
+        let radio = CornerRadius::same((14.0 * k) as u8);
+        let sombra = egui::Shadow { offset: [0, (6.0 * k) as i8], blur: (26.0 * k) as u8, spread: 0, color: Color32::from_black_alpha(90).gamma_multiply(alfa) };
+        p.add(sombra.as_shape(panel, radio));
+        p.rect(panel, radio, c.panel.gamma_multiply(0.96 * alfa), Stroke::new(1.0 * k, c.texto.gamma_multiply(0.14 * alfa)), StrokeKind::Inside);
+        let mut accion = None;
+        // Que un clic en el borde no llegue al fondo.
+        ui.interact(panel, ui.scope_id().with("lista"), Sense::click());
+        for (i, g) in filas.into_iter().enumerate() {
+            let zona = Rect::from_min_size(panel.min + vec2(aire, aire + i as f32 * fila), vec2(ancho - 2.0 * aire, fila));
+            let r = ui.interact(zona, ui.scope_id().with(("fila", i)), Sense::click());
+            if r.hovered() {
+                p.rect_filled(zona, 9.0 * k, c.texto.gamma_multiply(0.10 * alfa));
+            }
+            if i == puesto {
+                p.circle_filled(pos2(zona.left() + 15.0 * k, zona.center().y), 3.6 * k, c.acento.gamma_multiply(alfa));
+            }
+            p.galley(pos2(zona.left() + 30.0 * k, zona.center().y - g.size().y / 2.0), g, Color32::WHITE);
+            if r.clicked() && self.lista_abierta {
+                accion = Some(if que == Que::Sesion { Accion::Sesion(i) } else { Accion::Usuario(i) });
+            }
+        }
+        accion
     }
 
     /// Anota si cambió la hora. Devuelve si alguna cifra se está moviendo.
@@ -781,13 +874,66 @@ fn renglones(p: &Painter, c: &Pincel) -> Arc<egui::Galley> {
     let o = &c.e.opciones;
     let (que, letra, brillo) = match c.pieza.que {
         Que::Fecha => (fecha(o.fecha), FontId::proportional(23.0 * c.k), 0.95),
-        Que::Saludo => (saludo(o), fuente(FUERTE, 30.0 * c.k), 1.0),
+        Que::Saludo => (saludo(c.e), fuente(FUERTE, 30.0 * c.k), 1.0),
         Que::Frase => (o.frase.trim().to_owned(), FontId::proportional(21.0 * c.k), 0.9),
         _ => ("Escribe tu contraseña para entrar".into(), FontId::proportional(18.0 * c.k), 0.7),
     };
     let mut job = LayoutJob::simple(que, letra, c.color(brillo), 760.0 * c.k);
     job.halign = [egui::Align::LEFT, egui::Align::Center, egui::Align::RIGHT][c.pieza.zona.columna as usize];
     p.layout_job(job)
+}
+
+const BOTONES: [(Energia, &str); 3] = [(Energia::Suspender, "Suspender"), (Energia::Reiniciar, "Reiniciar"), (Energia::Apagar, "Apagar")];
+
+fn energia(ui: &mut Ui, c: &Pincel, caja: Rect) -> (Option<Accion>, bool) {
+    let p = ui.painter().clone();
+    let (k, mut accion, mut encima) = (c.k, None, false);
+    for (i, (que, nombre)) in BOTONES.into_iter().enumerate() {
+        let centro = pos2(caja.left() + (15.0 + 44.0 * i as f32) * k, caja.center().y);
+        let r = ui.interact(Rect::from_center_size(centro, vec2(44.0, 44.0) * k), ui.scope_id().with(nombre), Sense::click());
+        let color = c.color(if r.hovered() { 1.0 } else { 0.8 });
+        if r.hovered() {
+            encima = true;
+            p.circle_filled(centro, 20.0 * k, c.color(0.14));
+            texto(&p, caja.right_bottom() + vec2(0.0, 8.0 * k), Align2::RIGHT_TOP, nombre, FontId::proportional(16.0 * k), c.color(0.9));
+        }
+        if r.clicked() && !matches!(c.e.fase, Fase::Comprobando | Fase::Abriendo) {
+            accion = Some(Accion::Energia(que));
+        }
+        let trazo = Stroke::new(2.2 * k, color);
+        let arco = |centro: Pos2, radio: f32, de: f32, a: f32| (0..=32).map(|n| centro + egui::Vec2::angled(de + (a - de) * n as f32 / 32.0) * radio * k).collect::<Vec<_>>();
+        match que {
+            // Una luna: el borde de fuera y, de vuelta, el de otro círculo que la muerde.
+            Energia::Suspender => {
+                let mut puntos = arco(centro, 9.0, -0.32 * PI, -1.68 * PI + 0.5 * PI);
+                let (a, b) = (puntos[puntos.len() - 1], puntos[0]);
+                let control = centro + vec2(1.4, -1.4) * k;
+                puntos.extend((1..16).map(|n| {
+                    let t = n as f32 / 16.0;
+                    let mezcla = |x: f32, y: f32, z: f32| (1.0 - t) * (1.0 - t) * x + 2.0 * t * (1.0 - t) * y + t * t * z;
+                    pos2(mezcla(a.x, control.x, b.x), mezcla(a.y, control.y, b.y))
+                }));
+                p.add(Shape::closed_line(puntos, trazo));
+            }
+            Energia::Reiniciar => {
+                let puntos = arco(centro, 8.6, -0.25 * PI, 1.45 * PI);
+                let punta = puntos[0];
+                p.add(Shape::line(puntos, trazo));
+                p.add(Shape::line(vec![punta + vec2(0.6, -6.6) * k, punta + vec2(0.6, 0.4) * k, punta + vec2(-6.4, 0.4) * k], trazo));
+            }
+            Energia::Apagar => {
+                p.add(Shape::line(arco(centro, 8.6, -0.28 * PI, 1.28 * PI), trazo));
+                p.line_segment([centro - vec2(0.0, 10.5) * k, centro - vec2(0.0, 1.0) * k], trazo);
+            }
+        }
+    }
+    (accion, encima)
+}
+
+/// El nombre del usuario o de la sesión que está puesta.
+fn elegido(p: &Painter, c: &Pincel) -> Arc<egui::Galley> {
+    let nombre = c.e.acceso.as_ref().and_then(|a| if c.pieza.que == Que::Sesion { a.sesiones.get(a.sesion) } else { a.usuarios.get(a.usuario) });
+    una_linea(p, nombre.map_or("", |n| n), FontId::proportional(19.0 * c.k), c.color(0.9), 420.0 * c.k)
 }
 
 fn icono_y_texto(p: &Painter, c: &Pincel) -> (Arc<egui::Galley>, Arc<egui::Galley>) {
