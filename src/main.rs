@@ -11,6 +11,7 @@ mod musica;
 mod opciones;
 mod pam;
 mod piezas;
+mod sombras;
 mod tema;
 mod ventana;
 mod vigia;

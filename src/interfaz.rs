@@ -4,6 +4,7 @@ use crate::musica::Cancion;
 use crate::letras::Letras;
 use crate::opciones::{Desenfocar, Forma, FormatoFecha, Opciones};
 use crate::piezas::{Pieza, Que, Tono, Zona};
+use crate::sombras::Sombras;
 use crate::tema::{Clima, Colores};
 use egui::epaint::RectShape;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
@@ -11,6 +12,7 @@ use egui::{
     Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
     TextureId, Ui, pos2, vec2,
 };
+use std::cell::Cell;
 use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 use std::time::Instant;
@@ -81,6 +83,9 @@ pub struct Vista {
     hora: String,
     hora_previa: String,
     cambio: Option<Instant>,
+    sombras: Sombras,
+    /// Lo que dibuja el campo de contraseña, que tiene su propia caja y no lleva sombra.
+    sin_sombra: Cell<(usize, usize)>,
     /// Dónde quedó cada elemento la última vez.
     cajas: Vec<(Que, Rect)>,
 }
@@ -263,6 +268,8 @@ impl Vista {
             hora: String::new(),
             hora_previa: String::new(),
             cambio: None,
+            sombras: Sombras::default(),
+            sin_sombra: Cell::default(),
             cajas: Vec::new(),
         }
     }
@@ -270,6 +277,14 @@ impl Vista {
     /// Cuánto se ve del fondo animado, de 0 a 1.
     pub fn video(&self) -> f32 {
         self.video
+    }
+
+    /// Devuelve la memoria de la tarjeta.
+    ///
+    /// # Safety
+    /// El contexto con el que se pintó tiene que estar activo.
+    pub unsafe fn soltar(&self, gl: &egui_glow::glow::Context) {
+        unsafe { self.sombras.soltar(gl) }
     }
 
     /// Dónde quedó cada elemento, para moverlos en la ventana de opciones.
@@ -354,6 +369,8 @@ impl Vista {
         sigue |= seguir(&mut self.foco, foco, dt, 9.0);
         sigue |= self.contar_hora(&e.opciones, t);
         self.cajas.clear();
+        self.sin_sombra.set((0, 0));
+        let debajo = p.add(Shape::Noop);
         for zona in Zona::todas() {
             for (pieza, caja, presencia) in self.colocar(&p, e, zona, todo, k, t) {
                 let alfa = presencia * if pieza.que == Que::Clave { entrada } else { visible };
@@ -367,6 +384,12 @@ impl Vista {
                 self.cajas.push((pieza.que, caja));
             }
         }
+        let (desde, hasta) = self.sin_sombra.get();
+        let formas = ui.ctx().graphics(|g| {
+            let todas = g.get(ui.layer_id()).into_iter().flat_map(|l| l.all_entries()).enumerate().skip(debajo.0 + 1);
+            todas.filter(|(i, _)| !(desde..hasta).contains(i)).map(|(_, f)| f.clone()).collect()
+        });
+        p.set(debajo, self.sombras.de(ui.ctx(), formas, todo, k));
         sigue |= (t - self.nacida).as_secs_f32() < 2.0;
         Salida { sigue, accion, sobre_boton }
     }
@@ -484,14 +507,14 @@ impl Vista {
             Que::Clave => return self.capsula(ui, c, caja),
             Que::Clima | Que::Avisos => {
                 let (icono, texto) = icono_y_texto(&p, c);
-                con_sombra(&p, pos2(caja.left(), caja.center().y - icono.size().y / 2.0), icono, c.k);
-                con_sombra(&p, caja.right_top() - vec2(texto.size().x, 0.0), texto, c.k);
+                p.galley(pos2(caja.left(), caja.center().y - icono.size().y / 2.0), icono, Color32::WHITE);
+                p.galley(caja.right_top() - vec2(texto.size().x, 0.0), texto, Color32::WHITE);
             }
             _ => {
                 let g = renglones(&p, c);
                 // Con varios renglones, el texto se mide desde el lado al que se alinea.
                 let x = [caja.left(), caja.center().x, caja.right()][c.pieza.zona.columna as usize];
-                con_sombra(&p, pos2(x, caja.top()), g, c.k);
+                p.galley(pos2(x, caja.top()), g, Color32::WHITE);
             }
         }
         (None, false, false)
@@ -534,7 +557,6 @@ impl Vista {
     fn pintar_reloj(&self, p: &Painter, c: &Pincel, caja: Rect) {
         let r = self.reloj(p, c);
         let avance = self.cambio.map_or(1.0, |x| (c.t - x).as_secs_f32() / GIRO);
-        let k = r.letra.size / 80.0; // la sombra crece con las cifras
         let color = c.color(1.0);
         let previa: Vec<char> = self.hora_previa.chars().collect();
         let mut n = 0;
@@ -547,13 +569,13 @@ impl Vista {
                     // Centrados a la altura de las cifras, no sobre la línea base.
                     let g = p.layout_no_wrap(":".into(), r.letra.clone(), color.gamma_multiply(0.85));
                     let tinta = g.mesh_bounds;
-                    con_sombra(p, pos2(x, caja.top() + i as f32 * r.alto * ENTRE_LINEAS + r.alto / 2.0 - tinta.center().y), g, k);
+                    p.galley(pos2(x, caja.top() + i as f32 * r.alto * ENTRE_LINEAS + r.alto / 2.0 - tinta.center().y), g, Color32::WHITE);
                     x += r.dos_puntos;
                 } else {
                     let centro = x + r.celda / 2.0;
                     let antes = previa.get(n).copied().unwrap_or(cifra);
                     let una = |x: char, baja: f32, a: f32| {
-                        texto(p, pos2(centro, arriba + baja), Align2::CENTER_TOP, x, r.letra.clone(), color.gamma_multiply(a), k);
+                        texto(p, pos2(centro, arriba + baja), Align2::CENTER_TOP, x, r.letra.clone(), color.gamma_multiply(a));
                     };
                     if avance < 1.0 && antes != cifra {
                         let (a, salto) = (suave(avance), r.letra.size * 0.28);
@@ -615,7 +637,7 @@ impl Vista {
         let mut arriba = y - alto / 2.0;
         for g in [titulo, artista].into_iter().flatten() {
             let alto = g.size().y;
-            con_sombra(&p, pos2(x, arriba), g, k);
+            p.galley(pos2(x, arriba), g, Color32::WHITE);
             arriba += alto + 3.0 * k;
         }
         if !o.caratula {
@@ -668,6 +690,7 @@ impl Vista {
         }
 
         // ---- caja
+        let inicio = p.add(Shape::Noop).0;
         let borde = if error { c.error.gamma_multiply(0.9) } else { c.texto.gamma_multiply(0.16) };
         let radio = if o.campo == Forma::Recta { 12.0 * k } else { medida.y / 2.0 };
         let trazo = Stroke::new(1.5 * k, borde.gamma_multiply(resto));
@@ -725,6 +748,10 @@ impl Vista {
             p.add(Shape::line(vec![boton + vec2(l * 0.1, -l * 0.9), boton + vec2(l, 0.0), boton + vec2(l * 0.1, l * 0.9)], trazo));
         }
 
+        if o.campo != Forma::Linea {
+            self.sin_sombra.set((inicio, p.add(Shape::Noop).0));
+        }
+
         // ---- mensajes
         let bajo = pos2(centro.x - sacudida, caja.bottom() + 20.0 * k);
         if let Fase::Error(motivo) = &e.fase {
@@ -778,24 +805,9 @@ fn lineas_de_cancion(p: &Painter, m: &Cancion, c: &Pincel) -> (Option<Arc<egui::
     (una(&m.titulo, fuente(FUERTE, 21.0 * c.k), 1.0), una(&m.artista, FontId::proportional(17.0 * c.k), 0.85))
 }
 
-/// Texto directamente sobre el fondo de pantalla, con una sombra suave para que se lea también si es claro.
-fn con_sombra(p: &Painter, donde: Pos2, g: Arc<egui::Galley>, k: f32) -> Rect {
-    let alfa = g.job.sections.first().map_or(1.0, |s| s.format.color.a() as f32 / 255.0);
-    for (radio, fuerza) in [(1.0, 0.10), (2.2, 0.06), (3.6, 0.035)] {
-        let sombra = Color32::BLACK.gamma_multiply(fuerza * alfa);
-        for i in 0..8 {
-            let lado = egui::Vec2::angled(i as f32 / 8.0 * TAU) * radio * k + vec2(0.0, 0.8 * k);
-            p.galley_with_override_text_color(donde + lado, g.clone(), sombra);
-        }
-    }
-    let r = Rect::from_min_size(donde, g.size());
-    p.galley(donde, g, Color32::WHITE);
-    r
-}
-
-fn texto(p: &Painter, donde: Pos2, ancla: Align2, que: impl ToString, letra: FontId, color: Color32, k: f32) -> Rect {
+fn texto(p: &Painter, donde: Pos2, ancla: Align2, que: impl ToString, letra: FontId, color: Color32) {
     let g = p.layout_no_wrap(que.to_string(), letra, color);
-    con_sombra(p, ancla.anchor_size(donde, g.size()).min, g, k)
+    p.galley(ancla.anchor_size(donde, g.size()).min, g, Color32::WHITE);
 }
 
 fn una_linea(p: &Painter, texto: &str, letra: FontId, color: Color32, ancho: f32) -> Arc<egui::Galley> {

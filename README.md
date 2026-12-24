@@ -16,6 +16,7 @@ pkill -USR1 candado       abre desde fuera (por ejemplo, desde otra TTY)
 - `src/tema.rs`: lee lo que ya usa el escritorio: `hyprlock-wallpapers.conf`, `hyprlock-colors.conf` y `~/.cache/osd-lock`.
 - `src/vigia.rs`: sigue los cambios de tema y de opciones con la pantalla ya bloqueada.
 - `src/piezas.rs`: los elementos (hora, fecha, clima, saludo, frase, música, avisos, ayuda, contraseña) y los diseños ya hechos. La pantalla son nueve zonas; los de una misma zona se apilan en orden. `src/interfaz.rs` los mide, los coloca y los pinta.
+- `src/sombras.rs`: la sombra de todo lo que va suelto sobre el fondo, difuminada en la tarjeta (luz, si el texto es oscuro).
 - `src/letras.rs`: tipografías del sistema, por su nombre. Sin elegir ninguna, Inter, que va dentro del programa.
 - `src/opciones.rs`: `~/.config/candado/opciones`, un archivo de texto (entiende también el formato de antes de los elementos). `src/ventana.rs`: la ventana que lo edita; en la vista previa los elementos se arrastran.
 - Usa el servicio de PAM `candado` si existe; si no, `hyprlock` o `system-auth`.

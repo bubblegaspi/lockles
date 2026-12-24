@@ -962,6 +962,10 @@ impl OutputHandler for App {
         let Some(i) = self.monitores.iter().position(|m| m.salida == salida) else { return };
         let mut m = self.monitores.remove(i);
         if let (Some(gl), Some(d)) = (&self.gl, m.gl.take()) {
+            if gl.usar(&d.lienzo).is_ok() {
+                // SAFETY: es el contexto con el que se pintó, y acaba de quedar activo.
+                unsafe { d.vista.soltar(d.lienzo.pintor.gl()) };
+            }
             gl.soltar(d.lienzo);
         }
         if let Some(v) = &m.vista_wl {
