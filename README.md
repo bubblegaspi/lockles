@@ -15,8 +15,10 @@ pkill -USR1 candado       abre desde fuera (por ejemplo, desde otra TTY)
 - `src/animado.rs`: fondos animados. Si el fondo es un vídeo, `telon` (`~/Proyectos/telon`) lo decodifica en otro proceso y entrega los cuadros; aquí se les da el mismo acabado que a la imagen. Primero se ve siempre la imagen, y si telon no está, falla o se cuelga, se queda. Tras una caída de candado se vuelve sin vídeo.
 - `src/tema.rs`: lee lo que ya usa el escritorio: `hyprlock-wallpapers.conf`, `hyprlock-colors.conf` y `~/.cache/osd-lock`.
 - `src/vigia.rs`: sigue los cambios de tema y de opciones con la pantalla ya bloqueada.
-- `src/opciones.rs`: `~/.config/candado/opciones`, un archivo de texto. `src/ventana.rs`: la ventana que lo edita.
+- `src/piezas.rs`: los elementos (hora, fecha, clima, saludo, frase, música, avisos, ayuda, contraseña) y los diseños ya hechos. La pantalla son nueve zonas; los de una misma zona se apilan en orden. `src/interfaz.rs` los mide, los coloca y los pinta.
+- `src/letras.rs`: tipografías del sistema, por su nombre. Sin elegir ninguna, Inter, que va dentro del programa.
+- `src/opciones.rs`: `~/.config/candado/opciones`, un archivo de texto (entiende también el formato de antes de los elementos). `src/ventana.rs`: la ventana que lo edita; en la vista previa los elementos se arrastran.
 - Usa el servicio de PAM `candado` si existe; si no, `hyprlock` o `system-auth`.
 - `CANDADO_TIEMPOS=1` muestra cuánto tarda cada paso.
 
-Pruebas en un compositor aparte: `cargo build --release --features pruebas --target-dir target-pruebas` (la contraseña pasa a ser `prueba`; no instalar ese binario). `examples/raton.rs` mueve el ratón ahí dentro.
+Pruebas en un compositor aparte: `cargo build --release --features pruebas --target-dir target-pruebas` (la contraseña pasa a ser `prueba`; no instalar ese binario). `examples/raton.rs` mueve el ratón ahí dentro, hace clic y arrastra.

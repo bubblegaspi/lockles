@@ -1,7 +1,9 @@
 //! Lo que se ve. `Estado` es común a todos los monitores; `Vista` guarda las animaciones de cada uno.
 
 use crate::musica::Cancion;
-use crate::opciones::{Desenfocar, Lugar, Opciones};
+use crate::letras::Letras;
+use crate::opciones::{Desenfocar, Forma, FormatoFecha, Opciones};
+use crate::piezas::{Pieza, Que, Tono, Zona};
 use crate::tema::{Clima, Colores};
 use egui::epaint::RectShape;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
@@ -76,9 +78,11 @@ pub struct Vista {
     musica: f32,
     mayus: f32,
     cancion: Option<Cancion>,
-    hora: [char; 4],
-    hora_previa: [char; 4],
+    hora: String,
+    hora_previa: String,
     cambio: Option<Instant>,
+    /// Dónde quedó cada elemento la última vez.
+    cajas: Vec<(Que, Rect)>,
 }
 
 pub struct Salida {
@@ -87,11 +91,50 @@ pub struct Salida {
     pub sobre_boton: bool,
 }
 
+/// Lo que necesita cada elemento para dibujarse.
+struct Pincel<'a> {
+    e: &'a Estado,
+    pieza: &'a Pieza,
+    k: f32,
+    alfa: f32,
+    t: Instant,
+}
+
+impl Pincel<'_> {
+    fn color(&self, a: f32) -> Color32 {
+        let c = &self.e.colores;
+        let tono = match self.pieza.tono {
+            Tono::Tema => c.sobre_fondo,
+            Tono::Acento => c.acento,
+            Tono::Blanco => Color32::WHITE,
+            Tono::Negro => Color32::BLACK,
+        };
+        tono.gamma_multiply(a * self.alfa)
+    }
+}
+
+/// La hora repartida en líneas, con la medida de sus celdas.
+struct Reloj {
+    letra: FontId,
+    celda: f32,
+    dos_puntos: f32,
+    /// De la parte de arriba del texto a la de arriba de las cifras, y lo que miden estas.
+    aire: f32,
+    alto: f32,
+    /// Hueco a la izquierda de la primera cifra dentro de su celda.
+    lado: f32,
+    lineas: Vec<String>,
+}
+
+const ENTRE_LINEAS: f32 = 1.24;
+
+/// Lo que tarda una cifra en cambiar.
+const GIRO: f32 = 0.55;
 const RELOJ: &str = "reloj";
 const FUERTE: &str = "fuerte";
 const ICONOS: &str = "iconos";
 
-pub fn tipografias(extra: Option<Arc<FontData>>) -> FontDefinitions {
+pub fn tipografias(letras: &Letras, extra: Option<Arc<FontData>>) -> FontDefinitions {
     let mut f = FontDefinitions::empty();
     let mut poner = |nombre: &str, datos: &'static [u8]| {
         f.font_data.insert(nombre.into(), Arc::new(FontData::from_static(datos)));
@@ -107,6 +150,13 @@ pub fn tipografias(extra: Option<Arc<FontData>>) -> FontDefinitions {
         (FontFamily::Name(RELOJ.into()), vec![RELOJ.to_owned()]),
         (FontFamily::Name(ICONOS.into()), vec![ICONOS.to_owned()]),
     ];
+    // Las elegidas van delante; si les falta un signo, lo pone Inter.
+    for (nombre, elegida, donde) in [("reloj-elegida", &letras.reloj, 3), ("texto-elegida", &letras.texto, 0), ("fuerte-elegida", &letras.fuerte, 2)] {
+        if let Some(datos) = elegida {
+            f.font_data.insert(nombre.into(), datos.clone());
+            familias[donde].1.insert(0, nombre.into());
+        }
+    }
     if let Some(extra) = extra {
         f.font_data.insert("extra".into(), extra);
         for (_, lista) in &mut familias {
@@ -142,32 +192,63 @@ fn seguir(valor: &mut f32, meta: f32, dt: f32, rapidez: f32) -> bool {
     true
 }
 
-pub struct Ahora {
-    pub hora: [char; 4],
-    pub fecha: String,
-}
-
-pub fn ahora() -> Ahora {
-    const DIAS: [&str; 7] = ["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"];
-    const MESES: [&str; 12] =
-        ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
+fn fecha_y_hora() -> libc::tm {
     // SAFETY: localtime_r solo escribe en `tm`.
-    let tm = unsafe {
+    unsafe {
         let t = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
         libc::localtime_r(&t, &mut tm);
         tm
-    };
-    let cifra = |n: i32| char::from(b'0' + n as u8);
-    Ahora {
-        hora: [cifra(tm.tm_hour / 10), cifra(tm.tm_hour % 10), cifra(tm.tm_min / 10), cifra(tm.tm_min % 10)],
-        fecha: format!("{}, {} de {}", DIAS[tm.tm_wday as usize], tm.tm_mday, MESES[tm.tm_mon as usize]),
     }
+}
+
+/// Como `21:16`, o `9:16:05`.
+pub fn hora(o: &Opciones) -> String {
+    let tm = fecha_y_hora();
+    let mut hora = match (o.doce_horas, tm.tm_hour) {
+        (true, h) => format!("{}:{:02}", (h + 11) % 12 + 1, tm.tm_min),
+        (false, h) => format!("{h:02}:{:02}", tm.tm_min),
+    };
+    if o.segundos {
+        hora += &format!(":{:02}", tm.tm_sec);
+    }
+    hora
+}
+
+fn fecha(formato: FormatoFecha) -> String {
+    const DIAS: [&str; 7] = ["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"];
+    const MESES: [&str; 12] =
+        ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
+    let tm = fecha_y_hora();
+    let (dia, mes) = (DIAS[tm.tm_wday as usize], MESES[tm.tm_mon as usize]);
+    let tres = |s: &str| s.chars().take(3).collect::<String>();
+    match formato {
+        FormatoFecha::Larga => format!("{dia}, {} de {mes}", tm.tm_mday),
+        FormatoFecha::Corta => format!("{} {} {}", tres(dia), tm.tm_mday, tres(mes)),
+        FormatoFecha::Numeros => format!("{:02}/{:02}/{}", tm.tm_mday, tm.tm_mon + 1, tm.tm_year + 1900),
+    }
+}
+
+fn saludo(o: &Opciones) -> String {
+    let saludo = match fecha_y_hora().tm_hour {
+        6..=12 => "Buenos días",
+        13..=20 => "Buenas tardes",
+        _ => "Buenas noches",
+    };
+    let nombre = if o.nombre.trim().is_empty() { usuario() } else { o.nombre.trim().to_owned() };
+    if nombre.is_empty() { saludo.into() } else { format!("{saludo}, {nombre}") }
+}
+
+/// El nombre de la sesión, con mayúscula.
+pub fn usuario() -> String {
+    let nombre = std::env::var("USER").unwrap_or_default();
+    let mut letras = nombre.chars();
+    letras.next().map_or_else(String::new, |c| c.to_uppercase().chain(letras).collect())
 }
 
 impl Vista {
     pub fn nueva() -> Self {
-        let (t, hora) = (Instant::now(), ahora().hora);
+        let t = Instant::now();
         Self {
             nacida: t,
             foco: 0.0,
@@ -179,9 +260,10 @@ impl Vista {
             musica: 0.0,
             mayus: 0.0,
             cancion: None,
-            hora,
-            hora_previa: hora,
+            hora: String::new(),
+            hora_previa: String::new(),
             cambio: None,
+            cajas: Vec::new(),
         }
     }
 
@@ -190,7 +272,12 @@ impl Vista {
         self.video
     }
 
-    /// `principal`: el monitor donde se escribe; los demás solo muestran el fondo y la hora.
+    /// Dónde quedó cada elemento, para moverlos en la ventana de opciones.
+    pub fn cajas(&self) -> &[(Que, Rect)] {
+        &self.cajas
+    }
+
+    /// `principal`: el monitor donde se escribe; los demás solo muestran los elementos que van en todos.
     pub fn pintar(&mut self, ui: &mut Ui, e: &Estado, principal: bool, tex: &Texturas) -> Salida {
         let t = Instant::now();
         // Tras un rato quieta, la primera animación no debe dar un salto.
@@ -207,7 +294,7 @@ impl Vista {
         sigue |= seguir(&mut self.puntos, e.letras.len() as f32, dt, 20.0);
         sigue |= seguir(&mut self.boton, if e.letras.is_empty() { 0.0 } else { 1.0 }, dt, 16.0);
         sigue |= seguir(&mut self.mayus, if e.mayus { 1.0 } else { 0.0 }, dt, 14.0);
-        sigue |= seguir(&mut self.musica, if e.cancion.is_some() && e.opciones.musica { 1.0 } else { 0.0 }, dt, 9.0);
+        sigue |= seguir(&mut self.musica, if e.cancion.is_some() { 1.0 } else { 0.0 }, dt, 9.0);
         if e.cancion.is_some() {
             self.cancion.clone_from(&e.cancion);
         }
@@ -259,152 +346,244 @@ impl Vista {
             accion = Some(Accion::Despertar);
         }
 
-        // ---- hora, fecha y clima
-        let margen = 64.0 * k;
-        let base = todo.bottom() - 68.0 * k;
-        let sobre = |a: f32| e.colores.sobre_fondo.gamma_multiply(a * visible);
-        let centrado = e.opciones.reloj == Lugar::Centro;
-        let medida = 148.0 * k * e.opciones.tamano as f32 / 100.0;
-        let base_reloj = if centrado { todo.top() + todo.height() * 0.3 } else { base };
-        let ancla = if centrado { todo.center().x } else { todo.left() + margen };
-        sigue |= self.reloj(&p, pos2(ancla, base_reloj), centrado, medida, sobre(1.0), t);
-
-        let letra = FontId::proportional(23.0 * k);
-        let fecha = p.layout_no_wrap(ahora().fecha, letra.clone(), sobre(0.95));
-        let clima = e.clima.as_ref().filter(|_| e.opciones.clima).map(|c| {
-            (p.layout_no_wrap(c.icono.clone(), fuente(ICONOS, 25.0 * k), sobre(0.8)), p.layout_no_wrap(c.texto.clone(), letra, sobre(0.8)))
-        });
-        let (al_punto, al_icono, al_texto) = (22.0 * k, 20.0 * k, 17.0 * k);
-        let ancho = fecha.size().x + clima.as_ref().map_or(0.0, |(i, c)| al_punto + al_icono + i.size().x + al_texto + c.size().x);
-        let linea = base_reloj - medida * 0.727 - 30.0 * k;
-        let medio = linea - fecha.size().y / 2.0;
-        let mut x = if centrado { ancla - ancho / 2.0 } else { ancla + 7.0 * k };
-        let mut poner = |g: Arc<egui::Galley>, hueco: f32| {
-            x += hueco;
-            let medida = g.size();
-            con_sombra(&p, pos2(x, medio - medida.y / 2.0), g, k);
-            x += medida.x;
-            x
-        };
-        let fin = poner(fecha, 0.0);
-        if let Some((icono, texto)) = clima {
-            p.circle_filled(pos2(fin + al_punto, medio + 1.0 * k), 2.0 * k, sobre(0.5));
-            poner(icono, al_punto + al_icono);
-            poner(texto, al_texto);
-        }
-
+        // ---- elementos
         let foco = if principal { 1.0 } else { 0.0 };
         if (t - self.nacida).as_secs_f32() < 0.3 {
             self.foco = foco; // recién bloqueado todavía no se sabe dónde está el ratón: sin transición
         }
         sigue |= seguir(&mut self.foco, foco, dt, 9.0);
-        if self.foco > 0.0 {
-            let (visible, foco) = (visible * self.foco, self.foco);
-            let sobre = |a: f32| e.colores.sobre_fondo.gamma_multiply(a * visible);
-            let base = base + (1.0 - foco) * 16.0 * k;
-            // ---- música y avisos
-            let derecha = todo.right() - margen;
-            let mut arriba = base;
-            if self.musica > 0.0
-                && let Some(c) = self.cancion.clone()
-            {
-                let alfa = visible * self.musica;
-                let (alto, orden, encima) = self.tarjeta(ui, &c, tex.caratula, e, pos2(derecha, base + (1.0 - self.musica) * 14.0 * k), k, alfa);
-                if principal {
-                    accion = orden.or(accion);
-                    sobre_boton |= encima;
-                }
-                arriba -= (alto + 26.0 * k) * self.musica;
-            }
-            if e.avisos > 0 && e.opciones.avisos {
-                let cuantos = format!("{} aviso{} sin leer", e.avisos, if e.avisos == 1 { "" } else { "s" });
-                let r = texto(&p, pos2(derecha, arriba), Align2::RIGHT_BOTTOM, cuantos, FontId::proportional(19.0 * k), sobre(0.9), k);
-                texto(&p, pos2(r.left() - 15.0 * k, r.center().y), Align2::RIGHT_CENTER, "\u{f009a}", fuente(ICONOS, 21.0 * k), sobre(0.9), k);
-            }
-
-            // ---- pista para quien no sabe qué hacer
-            let espera = (t - self.nacida).as_secs_f32();
-            let pista = suave((espera - 1.2) / 0.8) * (1.0 - self.despierta);
-            sigue |= espera < 2.0;
-            if pista > 0.0 && e.opciones.pista {
-                let frase = "Escribe tu contraseña para entrar";
-                texto(&p, pos2(todo.center().x, base), Align2::CENTER_BOTTOM, frase, FontId::proportional(18.0 * k), sobre(0.7 * pista), k);
-            }
-
-            // ---- contraseña
-            if self.despierta > 0.0 {
-                let (orden, encima, anima) = self.capsula(ui, e, todo.center(), k, entrada * self.despierta * foco, t);
+        sigue |= self.contar_hora(&e.opciones, t);
+        self.cajas.clear();
+        for zona in Zona::todas() {
+            for (pieza, caja, presencia) in self.colocar(&p, e, zona, todo, k, t) {
+                let alfa = presencia * if pieza.que == Que::Clave { entrada } else { visible };
+                let pincel = Pincel { e, pieza: &pieza, k: k * pieza.tamano as f32 / 100.0, alfa, t };
+                let (orden, encima, anima) = self.pintar_pieza(ui, &pincel, tex, caja);
                 if principal {
                     accion = orden.or(accion);
                     sobre_boton |= encima;
                 }
                 sigue |= anima;
+                self.cajas.push((pieza.que, caja));
             }
         }
+        sigue |= (t - self.nacida).as_secs_f32() < 2.0;
         Salida { sigue, accion, sobre_boton }
     }
 
-    /// Las cifras tienen todas el mismo ancho, y la que cambia sube mientras entra la nueva.
-    fn reloj(&mut self, p: &Painter, origen: Pos2, centrado: bool, medida: f32, color: Color32, t: Instant) -> bool {
-        let hora = ahora().hora;
-        if hora != self.hora {
-            self.hora_previa = self.hora;
-            self.hora = hora;
-            self.cambio = Some(t);
-        }
-        let avance = self.cambio.map_or(1.0, |c| (t - c).as_secs_f32() / 0.55);
-        if avance >= 1.0 {
-            self.cambio = None;
-        }
-        let letra = fuente(RELOJ, medida);
-        let k = medida / 80.0; // la sombra crece con las cifras
-        let ancho = |c: char| p.layout_no_wrap(c.into(), letra.clone(), color).size().x;
-        let celda = ('0'..='9').map(ancho).fold(0.0, f32::max);
-        let dos_puntos = ancho(':');
-        let arriba = origen.y - medida * 0.969;
-        let mut x = origen.x - if centrado { (celda * 4.0 + dos_puntos) / 2.0 } else { 0.0 };
-        for i in 0..4 {
-            if i == 2 {
-                // Centrados a la altura de las cifras, no sobre la línea base.
-                texto(p, pos2(x + dos_puntos / 2.0, arriba - medida * 0.075), Align2::CENTER_TOP, ':', letra.clone(), color.gamma_multiply(0.85), k);
-                x += dos_puntos;
-            }
-            let centro = x + celda / 2.0;
-            if avance < 1.0 && self.hora[i] != self.hora_previa[i] {
-                let a = suave(avance);
-                let salto = medida * 0.28;
-                texto(p, pos2(centro, arriba - salto * a), Align2::CENTER_TOP, self.hora_previa[i], letra.clone(), color.gamma_multiply(1.0 - a), k);
-                texto(p, pos2(centro, arriba + salto * (1.0 - a)), Align2::CENTER_TOP, self.hora[i], letra.clone(), color.gamma_multiply(a), k);
-            } else {
-                texto(p, pos2(centro, arriba), Align2::CENTER_TOP, self.hora[i], letra.clone(), color, k);
-            }
-            x += celda;
-        }
-        avance < 1.0
+    /// Cuánto está un elemento, de 0 a 1. Al irse encoge también su sitio, y los demás se acomodan.
+    fn presencia(&self, pieza: &Pieza, e: &Estado, t: Instant) -> f32 {
+        let o = &e.opciones;
+        let espera = (t - self.nacida).as_secs_f32();
+        let propia = match pieza.que {
+            _ if !pieza.visible && pieza.que != Que::Clave => 0.0,
+            Que::Clave if o.campo_siempre => 1.0,
+            Que::Clave => self.despierta,
+            Que::Musica => self.musica,
+            Que::Avisos => (e.avisos > 0) as u8 as f32,
+            Que::Clima => e.clima.is_some() as u8 as f32,
+            Que::Frase => !o.frase.trim().is_empty() as u8 as f32,
+            // Para quien no sabe qué hacer: tarda un poco en salir.
+            Que::Pista => suave((espera - 1.2) / 0.8) * (1.0 - self.despierta) * if o.campo_siempre { 0.0 } else { 1.0 },
+            Que::Reloj | Que::Fecha | Que::Saludo => 1.0,
+        };
+        propia * if pieza.en_todos && pieza.que != Que::Clave { 1.0 } else { self.foco }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    /// Carátula, título y controles, apoyados en la esquina `esquina` (abajo a la derecha).
-    fn tarjeta(
-        &self,
-        ui: &mut Ui,
-        c: &Cancion,
-        caratula: Option<TextureId>,
-        e: &Estado,
-        esquina: Pos2,
-        k: f32,
-        alfa: f32,
-    ) -> (f32, Option<Accion>, bool) {
+    /// Los elementos de una zona, con su sitio.
+    fn colocar(&self, p: &Painter, e: &Estado, zona: Zona, todo: Rect, k: f32, t: Instant) -> Vec<(Pieza, Rect, f32)> {
+        let mut filas: Vec<Vec<(Pieza, egui::Vec2, f32)>> = Vec::new();
+        for pieza in e.opciones.piezas.iter().filter(|p| p.zona == zona) {
+            let presencia = self.presencia(pieza, e, t);
+            if presencia <= 0.0 {
+                continue;
+            }
+            let pincel = Pincel { e, pieza, k: k * pieza.tamano as f32 / 100.0, alfa: presencia, t };
+            let una = (*pieza, self.medir(p, &pincel), presencia);
+            match filas.last_mut() {
+                Some(fila) if pieza.junto => fila.push(una),
+                _ => filas.push(vec![una]),
+            }
+        }
+        // Lo que ocupa cada fila crece y encoge con sus elementos, incluida la separación.
+        let hueco = 28.0 * k;
+        let medidas: Vec<(f32, f32)> = filas
+            .iter()
+            .map(|f| (f.iter().map(|x| x.1.y).fold(0.0, f32::max), f.iter().map(|x| x.2).fold(0.0, f32::max)))
+            .collect();
+        let total: f32 = medidas.iter().map(|(alto, a)| (alto + hueco) * a).sum::<f32>() - hueco * medidas.iter().map(|m| m.1).fold(0.0, f32::max);
+        let margen = e.opciones.margen as f32 * k;
+        let mut y = match zona.fila {
+            0 => todo.top() + margen,
+            1 => todo.center().y - total / 2.0,
+            _ => todo.bottom() - margen - total,
+        };
+        let mut salida = Vec::new();
+        for (fila, (alto, presente)) in filas.into_iter().zip(medidas) {
+            let entre = 42.0 * k;
+            let ancho = fila.iter().map(|x| x.1.x).sum::<f32>() + entre * (fila.len() - 1) as f32;
+            let mut x = match zona.columna {
+                0 => todo.left() + margen,
+                1 => todo.center().x - ancho / 2.0,
+                _ => todo.right() - margen - ancho,
+            };
+            // Mientras aparece llega desde un poco más abajo.
+            let medio = y + alto * presente / 2.0 + (1.0 - presente) * 14.0 * k;
+            for (i, (pieza, medida, presencia)) in fila.into_iter().enumerate() {
+                if i > 0 {
+                    let pincel = Pincel { e, pieza: &pieza, k, alfa: presencia, t };
+                    p.circle_filled(pos2(x - entre / 2.0, medio + 1.0 * k), 2.0 * k, pincel.color(0.5));
+                }
+                salida.push((pieza, Rect::from_min_size(pos2(x, medio - medida.y / 2.0), medida), presencia));
+                x += medida.x + entre;
+            }
+            y += (alto + hueco) * presente;
+        }
+        salida
+    }
+
+    fn medir(&self, p: &Painter, c: &Pincel) -> egui::Vec2 {
+        let o = &c.e.opciones;
+        match c.pieza.que {
+            Que::Reloj => {
+                let r = self.reloj(p, c);
+                let ancho = r.lineas.iter().map(|l| r.ancho(l)).fold(0.0, f32::max);
+                vec2(ancho - 2.0 * r.lado, r.alto * (1.0 + ENTRE_LINEAS * (r.lineas.len() - 1) as f32))
+            }
+            Que::Musica => {
+                let (titulo, artista) = self.cancion.as_ref().map_or_else(Default::default, |m| lineas_de_cancion(p, m, c));
+                let texto = titulo.map_or(0.0, |g| g.size().x).max(artista.map_or(0.0, |g| g.size().x));
+                let lado = if o.caratula { (84.0 + 18.0) * c.k } else { 0.0 };
+                let botones = if o.controles { (42.0 * 3.0 + 12.0) * c.k } else { 0.0 };
+                vec2(lado + texto + botones, if o.caratula { 84.0 } else { 52.0 } * c.k)
+            }
+            // En el centro el campo queda justo en medio; abajo no hace falta tanto aire.
+            Que::Clave => {
+                let arriba: f32 = if o.candado { 74.0 } else { 0.0 };
+                let abajo = if c.pieza.zona.fila == 1 { arriba.max(44.0) } else { 44.0 };
+                vec2(o.campo_ancho as f32, 58.0 + arriba + abajo) * c.k
+            }
+            Que::Clima | Que::Avisos => {
+                let (icono, texto) = icono_y_texto(p, c);
+                vec2(icono.size().x + 16.0 * c.k + texto.size().x, texto.size().y)
+            }
+            _ => renglones(p, c).size(),
+        }
+    }
+
+    fn pintar_pieza(&mut self, ui: &mut Ui, c: &Pincel, tex: &Texturas, caja: Rect) -> (Option<Accion>, bool, bool) {
         let p = ui.painter().clone();
-        let lado = 84.0 * k;
-        let color = |a: f32| e.colores.sobre_fondo.gamma_multiply(a * alfa);
+        match c.pieza.que {
+            Que::Reloj => self.pintar_reloj(&p, c, caja),
+            Que::Musica => {
+                if let Some(cancion) = self.cancion.clone() {
+                    let (accion, encima) = self.tarjeta(ui, &cancion, tex.caratula, c, caja);
+                    return (accion, encima, false);
+                }
+            }
+            Que::Clave => return self.capsula(ui, c, caja),
+            Que::Clima | Que::Avisos => {
+                let (icono, texto) = icono_y_texto(&p, c);
+                con_sombra(&p, pos2(caja.left(), caja.center().y - icono.size().y / 2.0), icono, c.k);
+                con_sombra(&p, caja.right_top() - vec2(texto.size().x, 0.0), texto, c.k);
+            }
+            _ => {
+                let g = renglones(&p, c);
+                // Con varios renglones, el texto se mide desde el lado al que se alinea.
+                let x = [caja.left(), caja.center().x, caja.right()][c.pieza.zona.columna as usize];
+                con_sombra(&p, pos2(x, caja.top()), g, c.k);
+            }
+        }
+        (None, false, false)
+    }
+
+    /// Anota si cambió la hora. Devuelve si alguna cifra se está moviendo.
+    fn contar_hora(&mut self, o: &Opciones, t: Instant) -> bool {
+        let hora = hora(o);
+        if hora != self.hora {
+            self.hora_previa = std::mem::replace(&mut self.hora, hora);
+            // Si cambió el formato no hay de qué cifra a cuál moverse.
+            self.cambio = (self.hora_previa.len() == self.hora.len()).then_some(t);
+        }
+        if self.cambio.is_some_and(|c| (t - c).as_secs_f32() >= GIRO) {
+            self.cambio = None;
+        }
+        self.cambio.is_some()
+    }
+
+    fn reloj(&self, p: &Painter, c: &Pincel) -> Reloj {
+        let letra = fuente(RELOJ, 148.0 * c.k);
+        let una = |x: char| p.layout_no_wrap(x.into(), letra.clone(), Color32::WHITE);
+        let cero = una('0');
+        let celda = ('0'..='9').map(|x| una(x).size().x).fold(0.0, f32::max);
+        // Se mide la tinta y no el renglón: cada tipografía deja un aire distinto.
+        let tinta = cero.mesh_bounds;
+        let lineas = if c.e.opciones.apilado { self.hora.split(':').map(str::to_owned).collect() } else { vec![self.hora.clone()] };
+        Reloj {
+            celda,
+            dos_puntos: una(':').size().x,
+            aire: tinta.top(),
+            alto: tinta.height(),
+            lado: (celda - cero.size().x) / 2.0 + tinta.left(),
+            letra,
+            lineas,
+        }
+    }
+
+    /// Las cifras tienen todas el mismo ancho, y la que cambia sube mientras entra la nueva.
+    fn pintar_reloj(&self, p: &Painter, c: &Pincel, caja: Rect) {
+        let r = self.reloj(p, c);
+        let avance = self.cambio.map_or(1.0, |x| (c.t - x).as_secs_f32() / GIRO);
+        let k = r.letra.size / 80.0; // la sombra crece con las cifras
+        let color = c.color(1.0);
+        let previa: Vec<char> = self.hora_previa.chars().collect();
+        let mut n = 0;
+        for (i, linea) in r.lineas.iter().enumerate() {
+            let arriba = caja.top() - r.aire + i as f32 * r.alto * ENTRE_LINEAS;
+            let sobra = caja.width() + 2.0 * r.lado - r.ancho(linea);
+            let mut x = caja.left() - r.lado + sobra * c.pieza.zona.columna as f32 / 2.0;
+            for cifra in linea.chars() {
+                if cifra == ':' {
+                    // Centrados a la altura de las cifras, no sobre la línea base.
+                    let g = p.layout_no_wrap(":".into(), r.letra.clone(), color.gamma_multiply(0.85));
+                    let tinta = g.mesh_bounds;
+                    con_sombra(p, pos2(x, caja.top() + i as f32 * r.alto * ENTRE_LINEAS + r.alto / 2.0 - tinta.center().y), g, k);
+                    x += r.dos_puntos;
+                } else {
+                    let centro = x + r.celda / 2.0;
+                    let antes = previa.get(n).copied().unwrap_or(cifra);
+                    let una = |x: char, baja: f32, a: f32| {
+                        texto(p, pos2(centro, arriba + baja), Align2::CENTER_TOP, x, r.letra.clone(), color.gamma_multiply(a), k);
+                    };
+                    if avance < 1.0 && antes != cifra {
+                        let (a, salto) = (suave(avance), r.letra.size * 0.28);
+                        una(antes, -salto * a, 1.0 - a);
+                        una(cifra, salto * (1.0 - a), a);
+                    } else {
+                        una(cifra, 0.0, 1.0);
+                    }
+                    x += r.celda;
+                }
+                n += 1;
+            }
+            // En dos líneas, los dos puntos no se dibujan pero siguen contando.
+            n += c.e.opciones.apilado as usize;
+        }
+    }
+
+    /// Carátula, título y controles.
+    fn tarjeta(&self, ui: &mut Ui, m: &Cancion, caratula: Option<TextureId>, c: &Pincel, caja: Rect) -> (Option<Accion>, bool) {
+        let p = ui.painter().clone();
+        let (k, o) = (c.k, &c.e.opciones);
+        let color = |a: f32| c.color(a);
         let mut accion = None;
         let mut encima = false;
 
         let paso = 42.0 * k;
-        let y = esquina.y - lado / 2.0;
-        for (i, orden) in ["next", "play-pause", "previous"].into_iter().enumerate() {
-            let centro = pos2(esquina.x - paso * (i as f32 + 0.5) + 8.0 * k, y);
+        let y = caja.center().y;
+        let botones: &[&'static str] = if o.controles { &["next", "play-pause", "previous"] } else { &[] };
+        for (i, &orden) in botones.iter().enumerate() {
+            let centro = pos2(caja.right() - paso * (i as f32 + 0.5) + 8.0 * k, y);
             let r = ui.interact(Rect::from_center_size(centro, vec2(paso, paso)), ui.scope_id().with(orden), Sense::click());
             if r.hovered() {
                 encima = true;
@@ -415,7 +594,7 @@ impl Vista {
             }
             let brillo = color(if r.hovered() { 1.0 } else { 0.8 });
             match orden {
-                "play-pause" if c.suena => {
+                "play-pause" if m.suena => {
                     for lado in [-1.0, 1.0] {
                         p.rect_filled(Rect::from_center_size(centro + vec2(lado * 4.5 * k, 0.0), vec2(5.0, 18.0) * k), 1.5 * k, brillo);
                     }
@@ -429,37 +608,38 @@ impl Vista {
             }
         }
 
-        let derecha = esquina.x - paso * 3.0 - 12.0 * k;
-        let titulo = una_linea(&p, &c.titulo, fuente(FUERTE, 21.0 * k), color(1.0), 330.0 * k);
-        let artista = una_linea(&p, &c.artista, FontId::proportional(17.0 * k), color(0.85), 330.0 * k);
-        let x = derecha - titulo.size().x.max(artista.size().x);
-        if c.artista.is_empty() {
-            con_sombra(&p, pos2(x, y - titulo.size().y / 2.0), titulo, k);
-        } else {
-            let alto = titulo.size().y + artista.size().y + 3.0 * k;
-            let abajo = y - alto / 2.0 + titulo.size().y + 3.0 * k;
-            con_sombra(&p, pos2(x, y - alto / 2.0), titulo, k);
-            con_sombra(&p, pos2(x, abajo), artista, k);
+        let lado = caja.height();
+        let x = caja.left() + if o.caratula { lado + 18.0 * k } else { 0.0 };
+        let (titulo, artista) = lineas_de_cancion(&p, m, c);
+        let alto = [&titulo, &artista].into_iter().flatten().map(|g| g.size().y).sum::<f32>() + if artista.is_some() { 3.0 * k } else { 0.0 };
+        let mut arriba = y - alto / 2.0;
+        for g in [titulo, artista].into_iter().flatten() {
+            let alto = g.size().y;
+            con_sombra(&p, pos2(x, arriba), g, k);
+            arriba += alto + 3.0 * k;
         }
-
-        let marco = Rect::from_min_size(pos2(x - 18.0 * k - lado, esquina.y - lado), vec2(lado, lado));
+        if !o.caratula {
+            return (accion, encima);
+        }
+        let marco = Rect::from_min_size(caja.min, vec2(lado, lado));
         let radio = CornerRadius::same((14.0 * k) as u8);
         match caratula {
             Some(id) => {
                 let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                p.add(RectShape::filled(marco, radio, Color32::WHITE.gamma_multiply(alfa)).with_texture(id, uv));
+                p.add(RectShape::filled(marco, radio, Color32::WHITE.gamma_multiply(c.alfa)).with_texture(id, uv));
             }
             None => {
                 p.rect_filled(marco, radio, color(0.14));
                 p.text(marco.center(), Align2::CENTER_CENTER, "\u{f075a}", fuente(ICONOS, 36.0 * k), color(0.8));
             }
         }
-        (lado, accion, encima)
+        (accion, encima)
     }
 
-    fn capsula(&self, ui: &mut Ui, e: &Estado, centro: Pos2, k: f32, alfa: f32, t: Instant) -> (Option<Accion>, bool, bool) {
+    fn capsula(&self, ui: &mut Ui, pincel: &Pincel, sitio: Rect) -> (Option<Accion>, bool, bool) {
         let p = ui.painter().clone();
-        let c = &e.colores;
+        let Pincel { e, k, alfa, t, .. } = *pincel;
+        let (c, o) = (&e.colores, &e.opciones);
         let pasado = (t - e.desde).as_secs_f32();
         let error = matches!(e.fase, Fase::Error(_));
         let mut anima = false;
@@ -474,30 +654,37 @@ impl Vista {
         };
         // Al abrir, el candado se queda un instante a la vista mientras lo demás se va.
         let resto = if e.fase == Fase::Abriendo { alfa * (1.0 - suave(pasado / 0.18)) } else { alfa };
-        let centro = centro + vec2(sacudida, (1.0 - alfa) * 18.0 * k);
-        let medida = vec2(360.0, 58.0) * k;
+        let arriba = if o.candado { 74.0 * k } else { sitio.height() / 2.0 - 29.0 * k };
+        let arriba = if pincel.pieza.zona.fila == 1 { arriba } else { arriba.min(if o.candado { 74.0 * k } else { 0.0 }) };
+        let centro = pos2(sitio.center().x + sacudida, sitio.top() + arriba + 29.0 * k);
+        let medida = vec2(o.campo_ancho as f32, 58.0) * k;
         let caja = Rect::from_center_size(centro, medida);
 
         // ---- candado
-        let tono = if error { c.error } else { c.sobre_fondo };
+        let tono = if error { c.error.gamma_multiply(alfa) } else { pincel.color(1.0) };
         let abierto = if e.fase == Fase::Abriendo { rebote(pasado / 0.18) } else { 0.0 };
-        candado(&p, pos2(centro.x, caja.top() - 52.0 * k), k, tono.gamma_multiply(alfa), abierto);
+        if o.candado {
+            candado(&p, pos2(centro.x, caja.top() - 52.0 * k), k, tono, abierto);
+        }
 
         // ---- caja
         let borde = if error { c.error.gamma_multiply(0.9) } else { c.texto.gamma_multiply(0.16) };
-        p.rect(
-            caja,
-            medida.y / 2.0,
-            c.panel.gamma_multiply(0.62 * resto),
-            Stroke::new(1.5 * k, borde.gamma_multiply(resto)),
-            StrokeKind::Inside,
-        );
+        let radio = if o.campo == Forma::Recta { 12.0 * k } else { medida.y / 2.0 };
+        let trazo = Stroke::new(1.5 * k, borde.gamma_multiply(resto));
+        // Sobre el fondo, sin caja, los puntos van del color del fondo de pantalla y no del panel.
+        let (tinta, tenue) = if o.campo == Forma::Linea { (pincel.color(1.0), pincel.color(0.7)) } else { (c.texto, c.tenue) };
+        if o.campo == Forma::Linea {
+            let color = if error { c.error.gamma_multiply(resto) } else { pincel.color(0.55 + 0.45 * self.boton) };
+            p.line_segment([caja.left_bottom() - vec2(0.0, 4.0 * k), caja.right_bottom() - vec2(0.0, 4.0 * k)], Stroke::new(2.0 * k, color));
+        } else {
+            p.rect(caja, radio, c.panel.gamma_multiply(0.62 * resto), trazo, StrokeKind::Inside);
+        }
 
         // ---- puntos: centrados, y al llenarse corren hacia la izquierda
         let hueco = Rect::from_min_max(caja.min + vec2(medida.y * 1.15, 0.0), caja.max - vec2(medida.y * 1.15, 0.0));
         let vacio = (1.0 - self.puntos).clamp(0.0, 1.0);
         if vacio > 0.0 && e.fase != Fase::Abriendo {
-            p.text(centro, Align2::CENTER_CENTER, "Contraseña", FontId::proportional(18.0 * k), c.tenue.gamma_multiply(resto * vacio * 0.9));
+            p.text(centro, Align2::CENTER_CENTER, "Contraseña", FontId::proportional(18.0 * k), tenue.gamma_multiply(resto * vacio * 0.9));
         }
         let separacion = 19.0 * k;
         let recorte = p.with_clip_rect(hueco);
@@ -513,7 +700,7 @@ impl Vista {
             }
             let borde = ((x - hueco.left()) / (separacion * 1.5)).clamp(0.0, 1.0);
             let brillo = if latido { 0.55 + 0.35 * (pasado * 7.0 - i as f32 * 0.55).sin() } else { 1.0 };
-            recorte.circle_filled(pos2(x, centro.y), 5.2 * k * rebote(edad / 0.2), c.texto.gamma_multiply(resto * borde * brillo));
+            recorte.circle_filled(pos2(x, centro.y), 5.2 * k * rebote(edad / 0.2), tinta.gamma_multiply(resto * borde * brillo));
         }
 
         // ---- botón de entrar, o la espera
@@ -549,11 +736,46 @@ impl Vista {
                 Align2::CENTER_TOP,
                 "Bloq Mayús está activado",
                 FontId::proportional(18.0 * k),
-                c.sobre_fondo.gamma_multiply(resto * self.mayus * 0.9),
+                pincel.color(resto * self.mayus * 0.9),
             );
         }
         (accion, encima, anima)
     }
+}
+
+impl Reloj {
+    fn ancho(&self, linea: &str) -> f32 {
+        linea.chars().map(|x| if x == ':' { self.dos_puntos } else { self.celda }).sum()
+    }
+}
+
+/// Fecha, saludo, frase y ayuda: texto en uno o varios renglones, alineado hacia su lado de la pantalla.
+fn renglones(p: &Painter, c: &Pincel) -> Arc<egui::Galley> {
+    let o = &c.e.opciones;
+    let (que, letra, brillo) = match c.pieza.que {
+        Que::Fecha => (fecha(o.fecha), FontId::proportional(23.0 * c.k), 0.95),
+        Que::Saludo => (saludo(o), fuente(FUERTE, 30.0 * c.k), 1.0),
+        Que::Frase => (o.frase.trim().to_owned(), FontId::proportional(21.0 * c.k), 0.9),
+        _ => ("Escribe tu contraseña para entrar".into(), FontId::proportional(18.0 * c.k), 0.7),
+    };
+    let mut job = LayoutJob::simple(que, letra, c.color(brillo), 760.0 * c.k);
+    job.halign = [egui::Align::LEFT, egui::Align::Center, egui::Align::RIGHT][c.pieza.zona.columna as usize];
+    p.layout_job(job)
+}
+
+fn icono_y_texto(p: &Painter, c: &Pincel) -> (Arc<egui::Galley>, Arc<egui::Galley>) {
+    let (icono, que, brillo) = match (&c.pieza.que, &c.e.clima) {
+        (Que::Clima, Some(clima)) => (clima.icono.clone(), clima.texto.clone(), 0.85),
+        _ => ("\u{f009a}".into(), format!("{} aviso{} sin leer", c.e.avisos, if c.e.avisos == 1 { "" } else { "s" }), 0.9),
+    };
+    let (alto, icono_alto) = if c.pieza.que == Que::Clima { (23.0, 25.0) } else { (19.0, 21.0) };
+    let color = c.color(brillo);
+    (p.layout_no_wrap(icono, fuente(ICONOS, icono_alto * c.k), color), p.layout_no_wrap(que, FontId::proportional(alto * c.k), color))
+}
+
+fn lineas_de_cancion(p: &Painter, m: &Cancion, c: &Pincel) -> (Option<Arc<egui::Galley>>, Option<Arc<egui::Galley>>) {
+    let una = |que: &str, letra: FontId, a: f32| (!que.is_empty()).then(|| una_linea(p, que, letra, c.color(a), 330.0 * c.k));
+    (una(&m.titulo, fuente(FUERTE, 21.0 * c.k), 1.0), una(&m.artista, FontId::proportional(17.0 * c.k), 0.85))
 }
 
 /// Texto directamente sobre el fondo de pantalla, con una sombra suave para que se lea también si es claro.

@@ -1,0 +1,287 @@
+//! Los elementos de la pantalla: cuáles hay, dónde va cada uno y con qué aspecto.
+//!
+//! La pantalla tiene nueve zonas. Los elementos de una zona se apilan en el orden de la lista, y uno marcado
+//! como `junto` va en la misma línea que el anterior.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Que {
+    Reloj,
+    Fecha,
+    Clima,
+    Saludo,
+    Frase,
+    Musica,
+    Avisos,
+    Pista,
+    Clave,
+}
+
+/// Con su nombre en el archivo y en la ventana de opciones.
+pub const TODAS: [(Que, &str, &str); 9] = [
+    (Que::Reloj, "reloj", "Hora"),
+    (Que::Fecha, "fecha", "Fecha"),
+    (Que::Clima, "clima", "Clima"),
+    (Que::Saludo, "saludo", "Saludo"),
+    (Que::Frase, "frase", "Frase propia"),
+    (Que::Musica, "musica", "Música"),
+    (Que::Avisos, "avisos", "Avisos sin leer"),
+    (Que::Pista, "pista", "Ayuda para entrar"),
+    (Que::Clave, "contraseña", "Contraseña"),
+];
+
+/// Fila y columna, de 0 a 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Zona {
+    pub fila: u8,
+    pub columna: u8,
+}
+
+const FILAS: [&str; 3] = ["arriba", "medio", "abajo"];
+const COLUMNAS: [&str; 3] = ["izquierda", "centro", "derecha"];
+
+impl Zona {
+    pub const fn nueva(fila: u8, columna: u8) -> Self {
+        Self { fila, columna }
+    }
+
+    pub fn todas() -> impl Iterator<Item = Self> {
+        (0..9).map(|i| Self::nueva(i / 3, i % 3))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tono {
+    Tema,
+    Acento,
+    Blanco,
+    Negro,
+}
+
+pub const TONOS: [(Tono, &str, &str); 4] =
+    [(Tono::Tema, "tema", "Tema"), (Tono::Acento, "acento", "Acento"), (Tono::Blanco, "blanco", "Blanco"), (Tono::Negro, "negro", "Negro")];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pieza {
+    pub que: Que,
+    pub visible: bool,
+    pub zona: Zona,
+    pub junto: bool,
+    /// En tanto por ciento.
+    pub tamano: u32,
+    pub tono: Tono,
+    /// En todos los monitores, o solo en el que se está usando.
+    pub en_todos: bool,
+}
+
+pub const TAMANOS: std::ops::RangeInclusive<u32> = 50..=250;
+
+impl Pieza {
+    const fn nueva(que: Que, fila: u8, columna: u8) -> Self {
+        let en_todos = matches!(que, Que::Reloj | Que::Fecha | Que::Clima | Que::Saludo | Que::Frase);
+        Self { que, visible: true, zona: Zona::nueva(fila, columna), junto: false, tamano: 100, tono: Tono::Tema, en_todos }
+    }
+
+    const fn junto(mut self) -> Self {
+        self.junto = true;
+        self
+    }
+
+    const fn oculta(mut self) -> Self {
+        self.visible = false;
+        self
+    }
+
+    const fn al(mut self, tamano: u32) -> Self {
+        self.tamano = tamano;
+        self
+    }
+
+    /// `si abajo izquierda 100 tema todos [junto]`
+    pub fn a_texto(self) -> String {
+        format!(
+            "{} {} {} {} {} {}{}",
+            if self.visible { "si" } else { "no" },
+            FILAS[self.zona.fila as usize],
+            COLUMNAS[self.zona.columna as usize],
+            self.tamano,
+            TONOS.iter().find(|t| t.0 == self.tono).map_or("tema", |t| t.1),
+            if self.en_todos { "todos" } else { "activo" },
+            if self.junto { " junto" } else { "" },
+        )
+    }
+
+    /// Las palabras valen en cualquier orden; las que falten o no se entiendan dejan lo que había.
+    pub fn leer(mut self, texto: &str) -> Self {
+        self.junto = false;
+        for palabra in texto.split_whitespace() {
+            let en = |lista: &[&str]| lista.iter().position(|p| *p == palabra).map(|i| i as u8);
+            match palabra {
+                "si" | "sí" => self.visible = true,
+                "no" => self.visible = false,
+                "junto" => self.junto = true,
+                "todos" => self.en_todos = true,
+                "activo" => self.en_todos = false,
+                _ => {
+                    if let Some(f) = en(&FILAS) {
+                        self.zona.fila = f;
+                    } else if let Some(c) = en(&COLUMNAS) {
+                        self.zona.columna = c;
+                    } else if let Some(t) = TONOS.iter().find(|t| t.1 == palabra) {
+                        self.tono = t.0;
+                    } else if let Ok(n) = palabra.trim_end_matches('%').parse::<u32>() {
+                        self.tamano = n.clamp(*TAMANOS.start(), *TAMANOS.end());
+                    }
+                }
+            }
+        }
+        self
+    }
+}
+
+/// Diseños ya hechos: nombre, elementos, y si la hora va en dos líneas.
+pub fn disenos() -> [(&'static str, Vec<Pieza>, bool); 5] {
+    use Que::*;
+    let p = Pieza::nueva;
+    [
+        (
+            "Esquina",
+            vec![
+                p(Saludo, 2, 0).oculta(),
+                p(Fecha, 2, 0),
+                p(Clima, 2, 0).junto(),
+                p(Reloj, 2, 0),
+                p(Frase, 2, 1).oculta(),
+                p(Pista, 2, 1),
+                p(Avisos, 2, 2),
+                p(Musica, 2, 2),
+                p(Clave, 1, 1),
+            ],
+            false,
+        ),
+        (
+            "Centrado",
+            vec![
+                p(Fecha, 0, 1),
+                p(Clima, 0, 1).junto(),
+                p(Reloj, 0, 1).al(130),
+                p(Saludo, 1, 1).oculta(),
+                p(Clave, 1, 1),
+                p(Frase, 2, 1).oculta(),
+                p(Avisos, 2, 1),
+                p(Musica, 2, 1),
+                p(Pista, 2, 1),
+            ],
+            false,
+        ),
+        (
+            "Gigante",
+            vec![
+                p(Reloj, 1, 0).al(230),
+                p(Fecha, 1, 0).al(130),
+                p(Clima, 2, 0),
+                p(Saludo, 0, 0).oculta(),
+                p(Frase, 0, 0).oculta(),
+                p(Clave, 1, 1),
+                p(Pista, 2, 1),
+                p(Avisos, 2, 2),
+                p(Musica, 2, 2),
+            ],
+            true,
+        ),
+        (
+            "Bienvenida",
+            vec![
+                p(Reloj, 0, 0).al(70),
+                p(Fecha, 0, 0),
+                p(Clima, 0, 2),
+                p(Saludo, 1, 1).al(170),
+                p(Frase, 1, 1).oculta(),
+                p(Clave, 1, 1),
+                p(Pista, 1, 1),
+                p(Avisos, 2, 2),
+                p(Musica, 2, 0),
+            ],
+            false,
+        ),
+        (
+            "Mínimo",
+            vec![
+                p(Reloj, 1, 1).al(120),
+                p(Clave, 1, 1),
+                p(Fecha, 2, 1).oculta(),
+                p(Clima, 2, 1).oculta(),
+                p(Saludo, 2, 1).oculta(),
+                p(Frase, 2, 1).oculta(),
+                p(Musica, 2, 1).oculta(),
+                p(Avisos, 2, 1).oculta(),
+                p(Pista, 2, 1).oculta(),
+            ],
+            false,
+        ),
+    ]
+}
+
+pub fn iniciales() -> Vec<Pieza> {
+    disenos()[0].1.clone()
+}
+
+/// Lleva `que` a `zona`, delante del elemento número `antes_de` de esa zona (sin contarlo a él) o al final.
+pub fn mover(piezas: &mut Vec<Pieza>, que: Que, zona: Zona, antes_de: usize) {
+    let Some(i) = piezas.iter().position(|p| p.que == que) else { return };
+    let orden = |p: &[Pieza]| p.iter().filter(|p| p.zona == zona && p.visible).map(|p| p.que).collect::<Vec<_>>();
+    let antes = piezas.clone();
+    let mut pieza = piezas.remove(i);
+    // Quien iba en su línea pasa a encabezarla, en vez de unirse a la de más arriba.
+    if !pieza.junto
+        && let Some(sigue) = piezas[i..].iter_mut().find(|p| p.zona == pieza.zona && p.visible)
+    {
+        sigue.junto = false;
+    }
+    pieza.junto = false;
+    pieza.zona = zona;
+    let en_zona: Vec<usize> = piezas.iter().enumerate().filter(|(_, p)| p.zona == zona && p.visible).map(|(i, _)| i).collect();
+    let donde = en_zona.get(antes_de).copied().unwrap_or(piezas.len());
+    piezas.insert(donde, pieza);
+    if orden(piezas) == orden(&antes) {
+        *piezas = antes; // no se movió: tampoco se separa nada
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn los_disenos_tienen_todos_los_elementos() {
+        for (nombre, piezas, _) in disenos() {
+            for (que, _, _) in TODAS {
+                assert_eq!(piezas.iter().filter(|p| p.que == que).count(), 1, "{nombre}: {que:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ida_y_vuelta() {
+        for pieza in disenos().into_iter().flat_map(|d| d.1) {
+            let vacia = Pieza { visible: !pieza.visible, tamano: 77, ..Pieza::nueva(pieza.que, 0, 0) };
+            assert_eq!(vacia.leer(&pieza.a_texto()), pieza);
+        }
+    }
+
+    #[test]
+    fn mover_cambia_zona_y_orden() {
+        let mut p = iniciales();
+        mover(&mut p, Que::Reloj, Zona::nueva(2, 2), 1);
+        let orden = |p: &[Pieza]| p.iter().filter(|p| p.zona == Zona::nueva(2, 2) && p.visible).map(|p| p.que).collect::<Vec<_>>();
+        assert_eq!(orden(&p), [Que::Avisos, Que::Reloj, Que::Musica]);
+        mover(&mut p, Que::Reloj, Zona::nueva(2, 2), 9);
+        assert_eq!(orden(&p), [Que::Avisos, Que::Musica, Que::Reloj]);
+        assert_eq!(p.len(), 9);
+
+        let mut p = iniciales();
+        mover(&mut p, Que::Fecha, Zona::nueva(2, 0), 0);
+        assert_eq!(p, iniciales());
+        mover(&mut p, Que::Fecha, Zona::nueva(0, 0), 0);
+        assert!(!p.iter().find(|p| p.que == Que::Clima).unwrap().junto);
+    }
+}

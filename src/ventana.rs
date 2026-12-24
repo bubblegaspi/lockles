@@ -3,7 +3,9 @@
 use crate::fondo::{self, Ajuste, Fondo};
 use crate::interfaz::{self, Accion, Estado, Fase, Texturas, Vista};
 use crate::musica::Cancion;
-use crate::opciones::{Desenfocar, Lugar, Opciones};
+use crate::letras::{self, Letras};
+use crate::opciones::{ANCHOS, Desenfocar, Forma, FormatoFecha, MARGENES, Opciones};
+use crate::piezas::{self, Que, TAMANOS, TONOS, Zona};
 use crate::{bloqueo, tema};
 use eframe::egui::{
     self, Align, Button, Color32, ColorImage, CornerRadius, Frame, Layout, Margin, Rect, RichText, ScrollArea, Slider, Stroke, TextureHandle,
@@ -22,6 +24,17 @@ struct Pedido {
     ajuste: Ajuste,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Parte {
+    Fondo,
+    Elementos,
+}
+
+enum NovedadLetras {
+    Instaladas(Vec<String>),
+    Abiertas(Letras),
+}
+
 struct Ventana {
     opciones: Opciones,
     guardadas: Opciones,
@@ -37,6 +50,14 @@ struct Ventana {
     pedir: Sender<Pedido>,
     recibir: Receiver<Result<Fondo, String>>,
     elegidas: (Sender<(String, PathBuf)>, Receiver<(String, PathBuf)>),
+    parte: Parte,
+    elegido: Que,
+    /// El elemento que se está arrastrando. Se guarda al soltarlo.
+    arrastre: Option<Que>,
+    /// Las instaladas llegan solas, y los nombres de las que se están usando.
+    familias: Vec<String>,
+    letras: [String; 2],
+    de_letras: (Sender<NovedadLetras>, Receiver<NovedadLetras>),
     error: Option<String>,
 }
 
@@ -100,11 +121,17 @@ fn preparador(ctx: egui::Context) -> (Sender<Pedido>, Receiver<Result<Fondo, Str
 impl Ventana {
     fn nueva(cc: &eframe::CreationContext<'_>, monitores: Vec<(String, (u32, u32))>) -> Self {
         let colores = tema::Colores::leer();
-        cc.egui_ctx.set_fonts(interfaz::tipografias(None));
+        cc.egui_ctx.set_fonts(interfaz::tipografias(&Letras::default(), None));
         estilo(&cc.egui_ctx, &colores);
         let opciones = Opciones::leer();
         let (pedir, recibir) = preparador(cc.egui_ctx.clone());
         let ahora = Instant::now();
+        let de_letras = channel();
+        let (enviar, ctx) = (de_letras.0.clone(), cc.egui_ctx.clone());
+        std::thread::spawn(move || {
+            let _ = enviar.send(NovedadLetras::Instaladas(letras::instaladas()));
+            ctx.request_repaint();
+        });
         Self {
             guardadas: opciones.clone(),
             del_tema: tema::fondos(),
@@ -130,6 +157,12 @@ impl Ventana {
             pedir,
             recibir,
             elegidas: channel(),
+            parte: Parte::Elementos,
+            elegido: Que::Reloj,
+            arrastre: None,
+            familias: Vec::new(),
+            letras: Default::default(),
+            de_letras,
             error: None,
         }
     }
@@ -142,10 +175,28 @@ impl Ventana {
         while let Ok((monitor, ruta)) = self.elegidas.1.try_recv() {
             self.opciones.fondos.insert(monitor, ruta);
         }
-        if self.opciones != self.guardadas {
+        if self.estado.opciones != self.opciones {
+            self.estado.opciones = self.opciones.clone();
+        }
+        if self.opciones != self.guardadas && self.arrastre.is_none() {
             self.error = self.opciones.guardar().err().map(|e| format!("No se pudo guardar: {e}"));
             self.guardadas = self.opciones.clone();
-            self.estado.opciones = self.opciones.clone();
+        }
+        let nombres = [self.opciones.letra_reloj.clone(), self.opciones.letra.clone()];
+        if nombres != self.letras {
+            self.letras = nombres.clone();
+            let (enviar, ctx) = (self.de_letras.0.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let _ = enviar.send(NovedadLetras::Abiertas(Letras::buscar(&nombres[0], &nombres[1])));
+                ctx.request_repaint();
+            });
+        }
+        while let Ok(n) = self.de_letras.1.try_recv() {
+            match n {
+                NovedadLetras::Instaladas(lista) => self.familias = lista,
+                // Los controles también cambian de letra: así se ve cómo queda en pequeño.
+                NovedadLetras::Abiertas(letras) => ctx.set_fonts(interfaz::tipografias(&letras, None)),
+            }
         }
         let (nombre, (ancho, alto)) = &self.monitores[self.monitor];
         let ancho = (ALTO_PREVIA as f32 * *ancho as f32 / *alto as f32).round() as u32;
@@ -176,8 +227,114 @@ impl Ventana {
     }
 
     fn controles(&mut self, ui: &mut Ui) {
+        segmentos(ui, &mut self.parte, &[(Parte::Elementos, "Elementos"), (Parte::Fondo, "Fondo")]);
+        ui.add_space(10.0);
+        match self.parte {
+            Parte::Fondo => self.del_fondo(ui),
+            Parte::Elementos => self.de_elementos(ui),
+        }
+    }
+
+    fn de_elementos(&mut self, ui: &mut Ui) {
+        titulo(ui, "Diseño");
+        ui.horizontal_wrapped(|ui| {
+            for (nombre, lista, apilado) in piezas::disenos() {
+                let o = &mut self.opciones;
+                // El diseño decide dónde va todo y qué se ve; los colores son de cada uno.
+                let puesto = o.apilado == apilado && o.piezas.iter().map(|p| (p.que, p.visible, p.zona, p.junto)).eq(lista.iter().map(|p| (p.que, p.visible, p.zona, p.junto)));
+                if ui.selectable_label(puesto, nombre).clicked() {
+                    let tonos: Vec<_> = o.piezas.iter().map(|p| (p.que, p.tono, p.en_todos)).collect();
+                    (o.piezas, o.apilado) = (lista, apilado);
+                    for (que, tono, en_todos) in tonos {
+                        let p = o.pieza_mut(que);
+                        (p.tono, p.en_todos) = (tono, en_todos);
+                    }
+                }
+            }
+        });
+
+        titulo(ui, "Elementos");
+        ui.label(RichText::new("Arrástralos en la vista previa para moverlos").weak());
+        let mut elegido = self.elegido;
+        for (que, _, nombre) in piezas::TODAS {
+            ui.horizontal(|ui| {
+                // Sin el campo de contraseña no se sabría qué se está escribiendo.
+                let fija = que == Que::Clave;
+                let mut siempre = true;
+                let marca = if fija { &mut siempre } else { &mut self.opciones.pieza_mut(que).visible };
+                ui.add_enabled(!fija, egui::Checkbox::without_text(marca));
+                let fila = vec2(ui.available_width(), 24.0);
+                if ui.add_sized(fila, Button::selectable(elegido == que, nombre).right_text("")).clicked() {
+                    elegido = que;
+                }
+            });
+        }
+        if elegido != self.elegido {
+            self.elegido = elegido;
+            self.escribir(elegido == Que::Clave);
+        }
+        self.del_elegido(ui);
+
+        titulo(ui, "Todos los elementos");
+        deslizador(ui, "Margen", &mut self.opciones.margen, MARGENES, " px");
+        let familias = std::mem::take(&mut self.familias);
+        tipografia(ui, "Letra", &mut self.opciones.letra, &familias);
+        tipografia(ui, "De la hora", &mut self.opciones.letra_reloj, &familias);
+        self.familias = familias;
+    }
+
+    /// Los ajustes de un solo elemento.
+    fn del_elegido(&mut self, ui: &mut Ui) {
+        let que = self.elegido;
+        titulo(ui, piezas::TODAS.iter().find(|p| p.0 == que).map_or("", |p| p.2));
         let o = &mut self.opciones;
-        titulo(ui, "Fondo");
+        match que {
+            Que::Reloj => {
+                ui.checkbox(&mut o.doce_horas, "De 12 horas");
+                ui.checkbox(&mut o.segundos, "Con segundos");
+                ui.checkbox(&mut o.apilado, "Horas y minutos en dos líneas");
+            }
+            Que::Fecha => segmentos(
+                ui,
+                &mut o.fecha,
+                &[(FormatoFecha::Larga, "Completa"), (FormatoFecha::Corta, "Corta"), (FormatoFecha::Numeros, "Números")],
+            ),
+            Que::Saludo => {
+                ui.add(egui::TextEdit::singleline(&mut o.nombre).hint_text(interfaz::usuario()).char_limit(60));
+            }
+            Que::Frase => {
+                ui.add(egui::TextEdit::multiline(&mut o.frase).hint_text("Lo que quieras").desired_rows(2).char_limit(300));
+            }
+            Que::Musica => {
+                ui.checkbox(&mut o.caratula, "Carátula");
+                ui.checkbox(&mut o.controles, "Controles");
+            }
+            Que::Clave => {
+                segmentos(ui, &mut o.campo, &[(Forma::Capsula, "Redondo"), (Forma::Recta, "Recto"), (Forma::Linea, "Solo línea")]);
+                deslizador(ui, "Ancho", &mut o.campo_ancho, ANCHOS, " px");
+                ui.checkbox(&mut o.candado, "Dibujo del candado");
+                ui.checkbox(&mut o.campo_siempre, "Siempre a la vista");
+            }
+            Que::Clima | Que::Avisos | Que::Pista => {}
+        }
+        let encabeza = {
+            let p = *o.pieza(que);
+            o.piezas.iter().filter(|x| x.zona == p.zona && x.visible).position(|x| x.que == que).is_none_or(|i| i == 0)
+        };
+        let p = o.pieza_mut(que);
+        deslizador(ui, "Tamaño", &mut p.tamano, TAMANOS, " %");
+        segmentos(ui, &mut p.tono, &TONOS.map(|t| (t.0, t.2)));
+        if que != Que::Clave {
+            segmentos(ui, &mut p.en_todos, &[(true, "En todos los monitores"), (false, "En el activo")]);
+            if !encabeza {
+                ui.checkbox(&mut p.junto, "En la misma línea que el anterior");
+            }
+        }
+    }
+
+    fn del_fondo(&mut self, ui: &mut Ui) {
+        let o = &mut self.opciones;
+        titulo(ui, "Imagen o vídeo");
         if self.monitores.len() > 1 {
             let lista: Vec<(usize, &str)> = self.monitores.iter().enumerate().map(|(i, m)| (i, m.0.as_str())).collect();
             segmentos(ui, &mut self.monitor, &lista);
@@ -211,18 +368,8 @@ impl Ventana {
             &mut o.desenfocar,
             &[(Desenfocar::Nunca, "Nunca"), (Desenfocar::AlEscribir, "Al escribir"), (Desenfocar::Siempre, "Siempre")],
         );
-        ui.add_enabled_ui(o.desenfocar != Desenfocar::Nunca, |ui| deslizador(ui, "Intensidad", &mut o.desenfoque, 0..=100));
-        deslizador(ui, "Brillo", &mut o.brillo, 20..=100);
-
-        titulo(ui, "Reloj");
-        segmentos(ui, &mut o.reloj, &[(Lugar::Izquierda, "Abajo a la izquierda"), (Lugar::Centro, "Arriba al centro")]);
-        deslizador(ui, "Tamaño", &mut o.tamano, 50..=150);
-
-        titulo(ui, "Mostrar");
-        ui.checkbox(&mut o.clima, "Clima");
-        ui.checkbox(&mut o.musica, "Música, con sus controles");
-        ui.checkbox(&mut o.avisos, "Avisos sin leer");
-        ui.checkbox(&mut o.pista, "«Escribe tu contraseña para entrar»");
+        ui.add_enabled_ui(o.desenfocar != Desenfocar::Nunca, |ui| deslizador(ui, "Intensidad", &mut o.desenfoque, 0..=100, " %"));
+        deslizador(ui, "Brillo", &mut o.brillo, 20..=100, " %");
     }
 
     fn previa(&mut self, ui: &mut Ui) {
@@ -249,7 +396,8 @@ impl Ventana {
         let mut dentro = ui.new_child(UiBuilder::new().max_rect(marco).id_salt("previa"));
         dentro.set_clip_rect(marco);
         let r = self.vista.pintar(&mut dentro, &self.estado, true, &self.texturas);
-        if r.accion == Some(Accion::Despertar) {
+        self.mover(ui, marco);
+        if r.accion == Some(Accion::Despertar) && self.arrastre.is_none() {
             self.escribir(!self.estado.despierto);
         }
         if r.sigue {
@@ -262,6 +410,57 @@ impl Ventana {
             Some(e) => ui.colored_label(self.estado.colores.error, e),
             None => ui.label(RichText::new("Los cambios se guardan solos").weak()),
         };
+    }
+
+    /// Encima de la vista previa: elegir un elemento y arrastrarlo a otra zona.
+    fn mover(&mut self, ui: &mut Ui, marco: Rect) {
+        let k = marco.height() / 1080.0;
+        let acento = self.estado.colores.acento;
+        let p = ui.painter().with_clip_rect(marco);
+        let cajas = self.vista.cajas().to_vec();
+        for (que, caja) in &cajas {
+            let zona = caja.expand(12.0 * k).intersect(marco);
+            let r = ui.interact(zona, ui.scope_id().with(("elemento", *que)), egui::Sense::click_and_drag());
+            if r.clicked() || r.drag_started() {
+                self.elegido = *que;
+                self.parte = Parte::Elementos;
+            }
+            if r.drag_started() {
+                self.arrastre = Some(*que);
+            }
+            if r.hovered() || r.dragged() {
+                ui.ctx().set_cursor_icon(if r.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+            }
+            if (r.hovered() && self.arrastre.is_none()) || (self.elegido == *que && self.parte == Parte::Elementos) {
+                let fuerza = if self.elegido == *que { 0.9 } else { 0.4 };
+                p.rect_stroke(zona, 6.0, Stroke::new(1.5, acento.gamma_multiply(fuerza)), egui::StrokeKind::Inside);
+            }
+        }
+        let Some(que) = self.arrastre else { return };
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.arrastre = None;
+            return;
+        }
+        ui.ctx().request_repaint();
+        let Some(raton) = ui.input(|i| i.pointer.latest_pos()) else { return };
+        let tercio = |x: f32| (x * 3.0).clamp(0.0, 2.0) as u8;
+        let bajo = (raton - marco.min) / marco.size();
+        let destino = Zona::nueva(tercio(bajo.y), tercio(bajo.x));
+        for zona in Zona::todas() {
+            let medida = marco.size() / 3.0;
+            let caja = Rect::from_min_size(marco.min + vec2(zona.columna as f32, zona.fila as f32) * medida, medida).shrink(4.0);
+            let fuerza = if zona == destino { 0.22 } else { 0.0 };
+            p.rect(caja, 8.0, acento.gamma_multiply(fuerza), Stroke::new(1.0, acento.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+        }
+        // Entre los que ya están en esa zona, según la altura. Nunca en medio de una línea compartida.
+        let en_zona: Vec<_> = self.opciones.piezas.iter().filter(|p| p.zona == destino && p.visible && p.que != que).collect();
+        let altura = |q: Que| cajas.iter().find(|c| c.0 == q).map(|c| c.1.center().y);
+        let antes_de = en_zona
+            .iter()
+            .enumerate()
+            .find(|(i, p)| (*i == 0 || !p.junto) && altura(p.que).is_some_and(|y| raton.y < y))
+            .map_or(en_zona.len(), |(i, _)| i);
+        piezas::mover(&mut self.opciones.piezas, que, destino, antes_de);
     }
 
     fn escribir(&mut self, si: bool) {
@@ -312,6 +511,20 @@ fn elegir_imagen(ctx: egui::Context, enviar: Sender<(String, PathBuf)>, monitor:
     });
 }
 
+fn tipografia(ui: &mut Ui, nombre: &str, valor: &mut String, familias: &[String]) {
+    ui.horizontal(|ui| {
+        let ancho = ui.label(nombre).rect.width();
+        ui.add_space((72.0 - ancho).max(0.0));
+        let elegida = if valor.is_empty() { "Inter (normal)".to_owned() } else { valor.clone() };
+        egui::ComboBox::from_id_salt(nombre).width(200.0).truncate().height(360.0).selected_text(elegida).show_ui(ui, |ui| {
+            ui.selectable_value(valor, String::new(), "Inter (normal)");
+            for f in familias {
+                ui.selectable_value(valor, f.clone(), f);
+            }
+        });
+    });
+}
+
 fn titulo(ui: &mut Ui, texto: &str) {
     if ui.cursor().top() > ui.max_rect().top() + 4.0 {
         ui.add_space(18.0);
@@ -332,12 +545,12 @@ fn segmentos<T: PartialEq + Copy>(ui: &mut Ui, valor: &mut T, opciones: &[(T, &s
     });
 }
 
-fn deslizador(ui: &mut Ui, nombre: &str, valor: &mut u32, rango: std::ops::RangeInclusive<u32>) {
+fn deslizador(ui: &mut Ui, nombre: &str, valor: &mut u32, rango: std::ops::RangeInclusive<u32>, unidad: &str) {
     ui.horizontal(|ui| {
         let ancho = ui.label(nombre).rect.width();
         ui.add_space((72.0 - ancho).max(0.0));
         ui.spacing_mut().slider_width = 150.0;
-        ui.add(Slider::new(valor, rango).suffix(" %"));
+        ui.add(Slider::new(valor, rango).suffix(unidad));
     });
 }
 

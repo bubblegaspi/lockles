@@ -7,8 +7,10 @@ use crate::animado::{Acabado, Programas, Proyector};
 use crate::fondo::{self, Ajuste, Fondo};
 use crate::gl::{Gl, Lienzo};
 use crate::interfaz::{self, Accion, Estado, Fase, Texturas, Vista};
+use crate::letras::Letras;
 use crate::musica::{self, LADO_CARATULA, Novedad};
 use crate::opciones::Opciones;
+use crate::piezas::Que;
 use crate::{SALIDA_SIN_BLOQUEO, SIN_VIDEO, pam, tema, vigia};
 use egui::{Event, PointerButton, RawInput, Rect, Vec2, pos2};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
@@ -75,6 +77,9 @@ struct Dibujo {
 enum Mensaje {
     Clave(Result<(), String>),
     Fondo(String, (PathBuf, Ajuste), Result<Fondo, String>),
+    /// Las tipografías elegidas, y los nombres con los que se pidieron.
+    Letras([String; 2], Letras),
+    /// Una con los signos que faltaban.
     Tipografia(Arc<egui::FontData>),
 }
 
@@ -113,8 +118,11 @@ struct App {
     estado: Estado,
     principal: Option<wl_surface::WlSurface>,
     ultima_actividad: Instant,
-    minuto: [char; 4],
+    hora: String,
     caratula: Option<(String, Vec<u8>)>,
+    letras: Letras,
+    /// Se buscan mientras arranca OpenGL.
+    buscando: Option<std::thread::JoinHandle<Letras>>,
     tipografia: Option<Arc<egui::FontData>>,
     tipografia_pedida: bool,
     mensajes: Sender<Mensaje>,
@@ -187,8 +195,10 @@ pub fn bloquear(probar: Option<Duration>) -> i32 {
         },
         principal: None,
         ultima_actividad: inicio,
-        minuto: interfaz::ahora().hora,
+        hora: String::new(),
         caratula: None,
+        letras: Letras::default(),
+        buscando: None,
         tipografia: None,
         tipografia_pedida: false,
         mensajes,
@@ -212,6 +222,11 @@ pub fn bloquear(probar: Option<Duration>) -> i32 {
         app.cubrir(salida);
     }
 
+    let o = &app.estado.opciones;
+    if !(o.letra.is_empty() && o.letra_reloj.is_empty()) {
+        let (reloj, texto) = (o.letra_reloj.clone(), o.letra.clone());
+        app.buscando = Some(std::thread::spawn(move || Letras::buscar(&reloj, &texto)));
+    }
     WaylandSource::new(conexion, cola).insert(bucle.clone()).expect("fuente de Wayland");
     let fuente = |r: Result<_, _>| {
         if r.is_err() {
@@ -230,7 +245,9 @@ pub fn bloquear(probar: Option<Duration>) -> i32 {
     });
     fuente(bucle.insert_source(Timer::from_duration(Duration::from_secs(1)), |_, _, app: &mut App| {
         app.cada_segundo();
-        TimeoutAction::ToDuration(Duration::from_secs(1))
+        // Justo después de cada segundo, para que los del reloj no se salten ninguno.
+        let pasado = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_millis());
+        TimeoutAction::ToDuration(Duration::from_millis(1005 - pasado as u64))
     }).map(drop).map_err(drop));
     if let Some(v) = vigia::nuevo() {
         fuente(bucle.insert_source(v, |_, archivo, app: &mut App| {
@@ -358,6 +375,10 @@ impl App {
                 Err(e) => return self.sin_gl(&e),
             }
             self.marca("OpenGL listo");
+            if let Some(letras) = self.buscando.take().and_then(|h| h.join().ok()) {
+                self.letras = letras;
+                self.marca("tipografías listas");
+            }
             self.escuchar_musica();
         }
         for i in 0..self.monitores.len() {
@@ -368,7 +389,7 @@ impl App {
             match self.gl.as_ref().unwrap().lienzo(m.superficie.wl_surface(), m.real.0, m.real.1) {
                 Ok(lienzo) => {
                     let egui = egui::Context::default();
-                    egui.set_fonts(interfaz::tipografias(self.tipografia.clone()));
+                    egui.set_fonts(interfaz::tipografias(&self.letras, self.tipografia.clone()));
                     m.gl = Some(Dibujo { lienzo, egui, vista: Vista::nueva(), texturas: Texturas::default(), animado: None });
                 }
                 Err(e) => return self.sin_gl(&e),
@@ -717,14 +738,25 @@ impl App {
                 }
             }
             Mensaje::Fondo(nombre, _, Err(e)) => eprintln!("candado: fondo de {nombre}: {e}"),
-            Mensaje::Tipografia(datos) => {
-                for d in self.monitores.iter().filter_map(|m| m.gl.as_ref()) {
-                    d.egui.set_fonts(interfaz::tipografias(Some(datos.clone())));
+            Mensaje::Letras(nombres, letras) => {
+                let o = &self.estado.opciones;
+                if nombres == [o.letra_reloj.clone(), o.letra.clone()] {
+                    self.letras = letras;
+                    self.poner_letras();
                 }
+            }
+            Mensaje::Tipografia(datos) => {
                 self.tipografia = Some(datos);
-                self.redibujar();
+                self.poner_letras();
             }
         }
+    }
+
+    fn poner_letras(&mut self) {
+        for d in self.monitores.iter().filter_map(|m| m.gl.as_ref()) {
+            d.egui.set_fonts(interfaz::tipografias(&self.letras, self.tipografia.clone()));
+        }
+        self.redibujar();
     }
 
     fn abrir(&mut self) {
@@ -752,9 +784,9 @@ impl App {
             cambio = true;
         }
         // La hora se mira cada segundo, y no con una alarma, para que esté bien al volver de suspender.
-        let minuto = interfaz::ahora().hora;
-        if minuto != self.minuto {
-            self.minuto = minuto;
+        let hora = interfaz::hora(&self.estado.opciones);
+        if hora != self.hora {
+            self.hora = hora;
             self.estado.clima = tema::clima();
             cambio = true;
         }
@@ -771,7 +803,15 @@ impl App {
     /// El tema o las opciones cambiaron con la pantalla ya bloqueada.
     fn releer(&mut self) {
         self.estado.colores = tema::Colores::leer();
-        self.estado.opciones = Opciones::leer();
+        let antes = std::mem::replace(&mut self.estado.opciones, Opciones::leer());
+        let nombres = [self.estado.opciones.letra_reloj.clone(), self.estado.opciones.letra.clone()];
+        if nombres != [antes.letra_reloj, antes.letra] {
+            let enviar = self.mensajes.clone();
+            std::thread::spawn(move || {
+                let letras = Letras::buscar(&nombres[0], &nombres[1]);
+                let _ = enviar.send(Mensaje::Letras(nombres, letras));
+            });
+        }
         (self.fondos, self.videos) = (tema::fondos(), tema::videos());
         for i in 0..self.monitores.len() {
             let m = &self.monitores[i];
@@ -786,7 +826,7 @@ impl App {
     }
 
     fn escuchar_musica(&mut self) {
-        if !self.estado.opciones.musica {
+        if !self.estado.opciones.pieza(Que::Musica).visible {
             return;
         }
         let (enviar, recibir) = channel::channel();
