@@ -18,9 +18,9 @@ const GUARDADOS: usize = 8;
 /// Las opciones que cambian la imagen guardada.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Ajuste {
-    desenfocar: Desenfocar,
-    desenfoque: u32,
-    brillo: u32,
+    pub desenfocar: Desenfocar,
+    pub desenfoque: u32,
+    pub brillo: u32,
 }
 
 impl From<&Opciones> for Ajuste {
@@ -84,8 +84,11 @@ pub fn preparar(ruta: &Path, ancho: u32, alto: u32, ajuste: Ajuste) -> Result<Fo
     Ok(fondo)
 }
 
-/// La imagen recortada a la medida, sin más cambios.
+/// La imagen recortada a la medida, sin más cambios. De un vídeo, un cuadro.
 pub fn abrir(ruta: &Path, ancho: u32, alto: u32) -> Result<RgbaImage, String> {
+    if tema::es_video(ruta) {
+        return cuadro(ruta, ancho, alto);
+    }
     let original = image::ImageReader::open(ruta)
         .and_then(|l| l.with_guessed_format())
         .map_err(|e| e.to_string())?
@@ -94,12 +97,28 @@ pub fn abrir(ruta: &Path, ancho: u32, alto: u32) -> Result<RgbaImage, String> {
     Ok(original.resize_to_fill(ancho, alto, imageops::FilterType::CatmullRom).into_rgba8())
 }
 
+fn cuadro(ruta: &Path, ancho: u32, alto: u32) -> Result<RgbaImage, String> {
+    // Un vídeo más corto que eso no da nada: entonces, el primero.
+    for desde in [crate::animado::DESDE, 0.0] {
+        let salida = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-loglevel", "error", "-ss", &desde.to_string(), "-i"])
+            .arg(ruta)
+            .args(["-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-"])
+            .output()
+            .map_err(|e| format!("ffmpeg: {e}"))?;
+        if let Ok(i) = image::load_from_memory(&salida.stdout) {
+            return Ok(i.resize_to_fill(ancho, alto, imageops::FilterType::CatmullRom).into_rgba8());
+        }
+    }
+    Err(format!("{}: no se pudo leer el vídeo", ruta.display()))
+}
+
 /// Desenfoque y brillo. La parte de abajo queda más oscura para que se lean la hora y la música.
 pub fn acabar(imagen: &RgbaImage, a: Ajuste) -> Fondo {
     let (ancho, alto) = imagen.dimensions();
-    let brillo = a.brillo as f32 / 100.0;
-    let reposo = |y: f32| brillo * (1.0 - 0.57 * suave((y - 0.5) / 0.5));
-    let escribiendo = |y: f32| brillo * (0.68 - 0.23 * suave((y - 0.5) / 0.5));
+    let (reposo, escribiendo) = brillos(a);
+    let curva = |(arriba, pierde): (f32, f32)| move |y: f32| arriba - pierde * suave((y - 0.5) / 0.5);
+    let (reposo, escribiendo) = (curva(reposo), curva(escribiendo));
     let nublado = (a.desenfocar != Desenfocar::Nunca).then(|| desenfoque::desenfocar(imagen, sigma(a.desenfoque, alto)));
     let nitido = match &nublado {
         Some(n) if a.desenfocar == Desenfocar::Siempre => de_lineal(n, reposo),
@@ -109,8 +128,14 @@ pub fn acabar(imagen: &RgbaImage, a: Ajuste) -> Fondo {
     Fondo { ancho, alto, nitido, borroso, resto: None }
 }
 
+/// El brillo de arriba y cuánto se pierde hacia abajo, en reposo y al escribir.
+pub fn brillos(a: Ajuste) -> ((f32, f32), (f32, f32)) {
+    let b = a.brillo as f32 / 100.0;
+    ((b, b * 0.57), (b * 0.68, b * 0.23))
+}
+
 /// Curva en vez de recta: los valores bajos dan control fino y el máximo borra casi todo.
-fn sigma(desenfoque: u32, alto: u32) -> f32 {
+pub fn sigma(desenfoque: u32, alto: u32) -> f32 {
     80.0 * (desenfoque as f32 / 100.0).powf(1.7) * alto as f32 / 1080.0
 }
 

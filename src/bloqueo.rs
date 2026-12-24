@@ -3,19 +3,21 @@
 //! El orden importa: primero se bloquea con el fondo ya preparado (memoria compartida, sin GPU)
 //! y recién después se arranca OpenGL, que es lo lento.
 
+use crate::animado::{Acabado, Programas, Proyector};
 use crate::fondo::{self, Ajuste, Fondo};
 use crate::gl::{Gl, Lienzo};
 use crate::interfaz::{self, Accion, Estado, Fase, Texturas, Vista};
 use crate::musica::{self, LADO_CARATULA, Novedad};
 use crate::opciones::Opciones;
-use crate::{SALIDA_SIN_BLOQUEO, pam, tema, vigia};
+use crate::{SALIDA_SIN_BLOQUEO, SIN_VIDEO, pam, tema, vigia};
 use egui::{Event, PointerButton, RawInput, Rect, Vec2, pos2};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
 use smithay_client_toolkit::output::{OutputHandler, OutputInfo, OutputState};
 use smithay_client_toolkit::reexports::calloop::channel::{self, Sender};
 use smithay_client_toolkit::reexports::calloop::signals::{Signal, Signals};
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
-use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle, PostAction};
+use smithay_client_toolkit::reexports::calloop::generic::Generic;
+use smithay_client_toolkit::reexports::calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState, SimpleGlobal};
@@ -26,7 +28,7 @@ use smithay_client_toolkit::seat::pointer::{BTN_LEFT, PointerEvent, PointerEvent
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::session_lock::{SessionLock, SessionLockHandler, SessionLockState, SessionLockSurface, SessionLockSurfaceConfigure};
 use smithay_client_toolkit::shm::{Shm, ShmHandler, raw::RawPool};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wayland_client::globals::registry_queue_init;
@@ -37,6 +39,8 @@ use zeroize::Zeroizing;
 
 /// Sin tocar nada durante este tiempo, el campo de contraseña se esconde.
 const REPOSO: Duration = Duration::from_secs(10);
+/// Si un monitor no pide otro cuadro en este tiempo, está apagado: el vídeo se pausa.
+const APAGADO: Duration = Duration::from_millis(700);
 /// Reservado de una vez: si la cadena creciera, quedarían copias de la contraseña en memoria.
 const LARGO_CLAVE: usize = 512;
 
@@ -53,6 +57,9 @@ struct Monitor {
     pedido: Option<(PathBuf, Ajuste)>,
     gl: Option<Dibujo>,
     esperando_cuadro: bool,
+    ultimo_cuadro: Instant,
+    /// El proyector de su fondo animado.
+    proyector: Option<u64>,
     sucio: bool,
     eventos: Vec<Event>,
 }
@@ -62,6 +69,7 @@ struct Dibujo {
     egui: egui::Context,
     vista: Vista,
     texturas: Texturas,
+    animado: Option<Acabado>,
 }
 
 enum Mensaje {
@@ -84,7 +92,13 @@ struct App {
     cursores: Option<CursorShapeManager>,
     bloqueo: Option<SessionLock>,
     monitores: Vec<Monitor>,
-    fondos: Vec<(String, PathBuf)>,
+    fondos: tema::Fondos,
+    videos: tema::Fondos,
+    proyectores: Vec<Proyector>,
+    programas: Option<Programas>,
+    /// Cuántos proyectores se han lanzado; también sirve para darles nombre.
+    lanzados: u64,
+    sin_video: bool,
 
     teclado: Option<wl_keyboard::WlKeyboard>,
     puntero: Option<wl_pointer::WlPointer>,
@@ -145,6 +159,11 @@ pub fn bloquear(probar: Option<Duration>) -> i32 {
         bloqueo: None,
         monitores: Vec::new(),
         fondos: tema::fondos(),
+        videos: tema::videos(),
+        proyectores: Vec::new(),
+        programas: None,
+        lanzados: 0,
+        sin_video: std::env::var_os(SIN_VIDEO).is_some(),
         teclado: None,
         puntero: None,
         forma: None,
@@ -267,6 +286,8 @@ impl App {
             pedido: None,
             gl: None,
             esperando_cuadro: false,
+            ultimo_cuadro: Instant::now(),
+            proyector: None,
             sucio: false,
             eventos: Vec::new(),
         });
@@ -348,7 +369,7 @@ impl App {
                 Ok(lienzo) => {
                     let egui = egui::Context::default();
                     egui.set_fonts(interfaz::tipografias(self.tipografia.clone()));
-                    m.gl = Some(Dibujo { lienzo, egui, vista: Vista::nueva(), texturas: Texturas::default() });
+                    m.gl = Some(Dibujo { lienzo, egui, vista: Vista::nueva(), texturas: Texturas::default(), animado: None });
                 }
                 Err(e) => return self.sin_gl(&e),
             }
@@ -357,6 +378,7 @@ impl App {
             self.dibujar(i);
         }
         self.marca("interfaz visible");
+        self.ajustar_videos();
     }
 
     /// Sin OpenGL queda el fondo a la vista y se puede escribir la contraseña a ciegas.
@@ -379,6 +401,116 @@ impl App {
         d.texturas.nitido = Some(d.lienzo.textura(libres.map(|l| l[0]), &f.nitido, f.ancho, f.alto));
         d.texturas.borroso = Some(d.lienzo.textura(libres.map(|l| l[1]), &f.borroso, f.ancho, f.alto));
         d.texturas.tarde = tarde.then(Instant::now);
+    }
+
+    // ---- fondo animado. Todo lo que falle aquí deja a la vista la imagen fija.
+
+    /// Lanza los vídeos que hacen falta y suelta los que ya no.
+    fn ajustar_videos(&mut self) {
+        if self.sin_video || self.gl.is_none() || self.gl_fallo {
+            return;
+        }
+        for i in 0..self.monitores.len() {
+            let m = &self.monitores[i];
+            let ruta = self.estado.opciones.video(&self.fondos, &self.videos, &m.nombre).filter(|_| m.gl.is_some());
+            let medida = m.real;
+            let proyector = ruta.and_then(|ruta| {
+                let ya = self.proyectores.iter().find(|p| p.ruta == ruta && p.medida == medida).map(|p| p.id);
+                ya.or_else(|| self.lanzar(&ruta, medida).inspect_err(|e| eprintln!("candado: fondo animado: {e}")).ok())
+            });
+            let m = &mut self.monitores[i];
+            if m.proyector != proyector {
+                m.proyector = proyector;
+                if let Some(d) = &mut m.gl {
+                    d.texturas.video_visible = false;
+                }
+            }
+        }
+        let monitores = &self.monitores;
+        let sobran: Vec<Proyector> = self.proyectores.extract_if(.., |p| !monitores.iter().any(|m| m.proyector == Some(p.id))).collect();
+        for p in sobran {
+            self.soltar_video(p);
+        }
+    }
+
+    fn lanzar(&mut self, ruta: &Path, medida: (u32, u32)) -> Result<u64, String> {
+        self.lanzados += 1;
+        let id = self.lanzados;
+        let p = Proyector::nuevo(id, ruta, medida)?;
+        let escucha = p.escucha().map_err(|e| e.to_string())?;
+        self.bucle
+            .insert_source(Generic::new(escucha, Interest::READ, Mode::Level), move |_, _, app: &mut App| Ok(app.cuadro_de_video(id)))
+            .map_err(|e| e.to_string())?;
+        self.proyectores.push(p);
+        Ok(id)
+    }
+
+    fn soltar_video(&self, p: Proyector) {
+        let activo = self.gl.as_ref().zip(self.monitores.iter().find_map(|m| m.gl.as_ref())).filter(|(gl, d)| gl.usar(&d.lienzo).is_ok());
+        p.soltar(activo.map(|(_, d)| d.lienzo.pintor.gl().as_ref()));
+    }
+
+    fn cuadro_de_video(&mut self, id: u64) -> PostAction {
+        let Some(n) = self.proyectores.iter().position(|p| p.id == id) else { return PostAction::Remove };
+        if let Err(e) = self.pintar_video(n) {
+            eprintln!("candado: fondo animado: {e}");
+            let p = self.proyectores.remove(n);
+            self.soltar_video(p);
+            for i in 0..self.monitores.len() {
+                if self.monitores[i].proyector == Some(id) {
+                    if let Some(d) = &mut self.monitores[i].gl {
+                        d.texturas.video_visible = false;
+                    }
+                    self.dibujar(i);
+                }
+            }
+            return PostAction::Remove;
+        }
+        PostAction::Continue
+    }
+
+    fn pintar_video(&mut self, n: usize) -> Result<(), String> {
+        let gl = self.gl.as_ref().ok_or("sin OpenGL")?;
+        let Some(d) = self.monitores.iter().find_map(|m| m.gl.as_ref()) else { return Ok(()) };
+        gl.usar(&d.lienzo)?;
+        let suyo = d.lienzo.pintor.gl().clone();
+        let id = self.proyectores[n].id;
+        let Some(cuadro) = self.proyectores[n].recibir(gl, &suyo)? else { return Ok(()) };
+        if self.programas.is_none() {
+            self.programas = Some(Programas::nuevos(&suyo)?);
+            self.marca("primer cuadro del vídeo");
+        }
+        let ajuste = Ajuste::from(&self.estado.opciones);
+        for i in 0..self.monitores.len() {
+            let m = &mut self.monitores[i];
+            let (Some(d), true) = (&mut m.gl, m.proyector == Some(id)) else { continue };
+            if d.animado.as_ref().is_none_or(|a| a.de != id || a.medida() != m.real) {
+                // El de antes termina de irse; otro cuadro llegará.
+                if d.texturas.video.is_some() && d.vista.video() > 0.0 && !d.texturas.video_visible {
+                    continue;
+                }
+                if let Some(viejas) = d.texturas.video.take() {
+                    viejas.into_iter().for_each(|t| d.lienzo.pintor.free_texture(t));
+                }
+                let a = Acabado::nuevo(suyo.clone(), id, m.real)?;
+                d.texturas.video = Some(a.salidas.map(|t| d.lienzo.pintor.register_native_texture(t)));
+                d.animado = Some(a);
+            }
+            let (Some(a), Some(programas)) = (&mut d.animado, &self.programas) else { continue };
+            a.pintar(programas, cuadro, ajuste)?;
+            d.texturas.video_visible = true;
+            self.dibujar(i);
+        }
+        Ok(())
+    }
+
+    /// Con los monitores apagados no se decodifica nada.
+    fn pausar_videos(&mut self) {
+        for p in &mut self.proyectores {
+            let visible = |m: &Monitor| m.proyector == Some(p.id) && !(m.esperando_cuadro && m.ultimo_cuadro.elapsed() >= APAGADO);
+            let alguno = self.monitores.iter().any(visible);
+            p.pausar(!alguno);
+        }
     }
 
     fn subir_caratula(&mut self, i: usize) {
@@ -446,6 +578,7 @@ impl App {
             return;
         }
         m.esperando_cuadro = true;
+        m.ultimo_cuadro = Instant::now();
         let repetir = cuadro.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.repaint_delay < Duration::from_millis(20));
         let Some(r) = resultado else { return };
         m.sucio = r.sigue || repetir;
@@ -607,6 +740,7 @@ impl App {
     // ---- lo que cambia solo
 
     fn cada_segundo(&mut self) {
+        self.pausar_videos();
         let mut cambio = false;
         if self.estado.despierto
             && self.clave.is_empty()
@@ -638,7 +772,7 @@ impl App {
     fn releer(&mut self) {
         self.estado.colores = tema::Colores::leer();
         self.estado.opciones = Opciones::leer();
-        self.fondos = tema::fondos();
+        (self.fondos, self.videos) = (tema::fondos(), tema::videos());
         for i in 0..self.monitores.len() {
             let m = &self.monitores[i];
             let pedido = self.estado.opciones.fondo(&self.fondos, &m.nombre).map(|r| (r, Ajuste::from(&self.estado.opciones)));
@@ -647,6 +781,7 @@ impl App {
                 self.subir_fondo(i, true);
             }
         }
+        self.ajustar_videos();
         self.redibujar();
     }
 
@@ -750,6 +885,7 @@ impl SessionLockHandler for App {
             self.monitores[i].esperando_cuadro = false;
             self.subir_fondo(i, false);
             self.dibujar(i);
+            self.ajustar_videos();
         } else {
             self.primer_cuadro(i);
             self.marca("primer cuadro");
@@ -763,6 +899,9 @@ impl CompositorHandler for App {
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, superficie: &wl_surface::WlSurface, _: u32) {
         let Some(i) = self.indice(superficie) else { return };
         self.monitores[i].esperando_cuadro = false;
+        if self.monitores[i].ultimo_cuadro.elapsed() >= APAGADO {
+            self.pausar_videos(); // el monitor vuelve a encenderse
+        }
         if self.monitores[i].sucio {
             self.dibujar(i);
         }
@@ -791,6 +930,7 @@ impl OutputHandler for App {
         if self.principal.as_ref() == Some(m.superficie.wl_surface()) {
             self.principal = None;
         }
+        self.ajustar_videos();
         self.redibujar();
     }
 }

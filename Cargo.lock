@@ -353,6 +353,7 @@ dependencies = [
  "libc",
  "rayon",
  "rfd",
+ "rustix 1.1.7",
  "serde_json",
  "sha1_smol",
  "smithay-client-toolkit 0.21.1",

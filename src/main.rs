@@ -1,5 +1,6 @@
 //! candado: pantalla de bloqueo para Wayland.
 
+mod animado;
 mod bloqueo;
 mod desenfoque;
 mod fondo;
@@ -18,6 +19,9 @@ use std::time::{Duration, Instant};
 
 /// El compositor no dejó bloquear: volver a intentarlo no sirve.
 pub const SALIDA_SIN_BLOQUEO: i32 = 3;
+
+/// Tras una caída, lo que no hace falta para bloquear se deja fuera.
+pub const SIN_VIDEO: &str = "CANDADO_SIN_VIDEO";
 
 const AYUDA: &str = "\
 candado                   bloquea la pantalla
@@ -74,10 +78,13 @@ fn vigilar(argumentos: &[String]) -> ExitCode {
         let inicio = Instant::now();
         let mut orden = Command::new(&programa);
         if argumentos.is_empty() { orden.arg("--pantalla") } else { orden.args(argumentos) };
+        if caidas > 0 {
+            orden.env(SIN_VIDEO, "1");
+        }
         match orden.status().map(|e| e.code()) {
             Ok(Some(0)) => return ExitCode::SUCCESS,
             Ok(Some(SALIDA_SIN_BLOQUEO)) => return ExitCode::from(SALIDA_SIN_BLOQUEO as u8),
-            otro => eprintln!("candado: la pantalla se cayó ({otro:?}), se lanza de nuevo"),
+            otro => eprintln!("candado: la pantalla se cayó ({otro:?}), se lanza de nuevo sin fondo animado"),
         }
         caidas = if inicio.elapsed() < Duration::from_secs(5) { caidas + 1 } else { 1 };
         if caidas >= 5 {

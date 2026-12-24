@@ -2,7 +2,7 @@
 
 use egui::Color32;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn casa() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
@@ -48,13 +48,33 @@ impl Colores {
     }
 }
 
-/// El fondo de bloqueo de cada monitor, el mismo archivo que cambia `bin/lock wallpaper`.
-pub fn fondos() -> Vec<(String, PathBuf)> {
-    let texto = std::fs::read_to_string(casa().join(".config/hypr/hyprlock-wallpapers.conf")).unwrap_or_default();
+/// Fondos de cada monitor, por su nombre sin guiones.
+pub type Fondos = Vec<(String, PathBuf)>;
+
+pub fn es_video(ruta: &Path) -> bool {
+    let e = ruta.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    ["mp4", "mkv", "webm", "mov", "avi", "m4v", "gif"].contains(&e.as_str())
+}
+
+fn paredes() -> String {
+    std::fs::read_to_string(casa().join(".config/hypr/hyprlock-wallpapers.conf")).unwrap_or_default()
+}
+
+/// La imagen de bloqueo de cada monitor, el mismo archivo que cambia `bin/lock wallpaper`.
+pub fn fondos() -> Fondos {
+    leer_fondos(&paredes(), "$wall_")
+}
+
+/// El vídeo del que se sacó esa imagen, en los monitores donde lo hay.
+pub fn videos() -> Fondos {
+    leer_fondos(&paredes(), "$video_")
+}
+
+fn leer_fondos(texto: &str, cual: &str) -> Fondos {
     texto
         .lines()
         .filter_map(|l| {
-            let (nombre, ruta) = l.strip_prefix("$wall_")?.split_once('=')?;
+            let (nombre, ruta) = l.strip_prefix(cual)?.split_once('=')?;
             let ruta = ruta.trim().replace("##", "#");
             let ruta = match ruta.strip_prefix("~/") {
                 Some(resto) => casa().join(resto),
@@ -67,8 +87,18 @@ pub fn fondos() -> Vec<(String, PathBuf)> {
 
 /// Un monitor sin fondo propio usa el primero.
 pub fn fondo_de(fondos: &[(String, PathBuf)], monitor: &str) -> Option<PathBuf> {
+    pared_de(fondos, monitor).map(|(_, r)| r.clone())
+}
+
+fn pared_de<'a>(fondos: &'a [(String, PathBuf)], monitor: &str) -> Option<&'a (String, PathBuf)> {
     let clave = monitor.replace('-', "");
-    fondos.iter().find(|(n, _)| *n == clave).or(fondos.first()).map(|(_, r)| r.clone())
+    fondos.iter().find(|(n, _)| *n == clave).or(fondos.first())
+}
+
+/// El vídeo que va con la imagen de `fondo_de`.
+pub fn video_de(fondos: &[(String, PathBuf)], videos: &[(String, PathBuf)], monitor: &str) -> Option<PathBuf> {
+    let (pared, _) = pared_de(fondos, monitor)?;
+    videos.iter().find(|(n, _)| n == pared).map(|(_, r)| r.clone())
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -127,5 +157,15 @@ mod pruebas {
         let f = vec![("DP3".into(), PathBuf::from("/a")), ("DP1".into(), PathBuf::from("/b"))];
         assert_eq!(fondo_de(&f, "DP-1"), Some("/b".into()));
         assert_eq!(fondo_de(&f, "HDMI-A-1"), Some("/a".into()));
+        let v = vec![("DP3".into(), PathBuf::from("/a.mp4"))];
+        assert_eq!(video_de(&f, &v, "HDMI-A-1"), Some("/a.mp4".into()));
+        assert_eq!(video_de(&f, &v, "DP-1"), None);
+    }
+
+    #[test]
+    fn imagen_y_video_del_mismo_archivo() {
+        let t = "# nota\n$wall_DP3 = /a.png\n$video_DP1 = /v ##1.mp4\n$wall_DP1 = /b.png\n";
+        assert_eq!(leer_fondos(t, "$wall_").len(), 2);
+        assert_eq!(leer_fondos(t, "$video_"), vec![("DP1".to_owned(), PathBuf::from("/v #1.mp4"))]);
     }
 }

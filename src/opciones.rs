@@ -26,6 +26,8 @@ pub struct Opciones {
     pub brillo: u32,
     /// Fondo propio por monitor. El que no esté usa el del tema.
     pub fondos: BTreeMap<String, PathBuf>,
+    /// Si el fondo es un vídeo, que se mueva.
+    pub animado: bool,
     pub reloj: Lugar,
     /// Tamaño del reloj en tanto por ciento, de 50 a 150.
     pub tamano: u32,
@@ -42,6 +44,7 @@ impl Default for Opciones {
             desenfoque: 50,
             brillo: 88,
             fondos: BTreeMap::new(),
+            animado: true,
             reloj: Lugar::Izquierda,
             tamano: 100,
             clima: true,
@@ -82,6 +85,7 @@ impl Opciones {
                 }
                 "desenfoque" => o.desenfoque = numero(o.desenfoque, 0, 100),
                 "brillo" => o.brillo = numero(o.brillo, 20, 100),
+                "animado" => o.animado = si(o.animado),
                 "reloj" => o.reloj = if valor == "centro" { Lugar::Centro } else { Lugar::Izquierda },
                 "tamaño-reloj" => o.tamano = numero(o.tamano, 50, 150),
                 "clima" => o.clima = si(o.clima),
@@ -108,11 +112,12 @@ impl Opciones {
             "# Opciones de candado. Se cambian aquí o con: candado opciones\n\n\
              # nunca, al-escribir, siempre\ndesenfocar = {}\n\
              # 0 a 100\ndesenfoque = {}\n\
-             # 20 a 100\nbrillo = {}\n\n\
+             # 20 a 100\nbrillo = {}\n\
+             # si, no: los fondos que son un vídeo se mueven\nanimado = {}\n\n\
              # izquierda, centro\nreloj = {}\n\
              # 50 a 150\ntamaño-reloj = {}\n\n\
              # si, no\nclima = {}\nmusica = {}\navisos = {}\npista = {}\n\n\
-             # Fondo propio de un monitor: fondo.DP-1 = /ruta/imagen.jpg (sin esta línea usa el del tema)\n",
+             # Fondo propio de un monitor: fondo.DP-1 = /ruta/imagen.jpg, o un vídeo (sin esta línea usa el del tema)\n",
             match self.desenfocar {
                 Desenfocar::Nunca => "nunca",
                 Desenfocar::AlEscribir => "al-escribir",
@@ -120,6 +125,7 @@ impl Opciones {
             },
             self.desenfoque,
             self.brillo,
+            si(self.animado),
             if self.reloj == Lugar::Centro { "centro" } else { "izquierda" },
             self.tamano,
             si(self.clima),
@@ -141,9 +147,19 @@ impl Opciones {
         std::fs::rename(temporal, destino)
     }
 
-    /// El fondo propio si la imagen sigue existiendo; si no, el del tema.
+    fn propio(&self, monitor: &str) -> Option<PathBuf> {
+        self.fondos.get(monitor).filter(|r| r.is_file()).cloned()
+    }
+
+    /// El fondo propio si el archivo sigue existiendo; si no, el del tema.
     pub fn fondo(&self, del_tema: &[(String, PathBuf)], monitor: &str) -> Option<PathBuf> {
-        self.fondos.get(monitor).filter(|r| r.is_file()).cloned().or_else(|| tema::fondo_de(del_tema, monitor))
+        self.propio(monitor).or_else(|| tema::fondo_de(del_tema, monitor))
+    }
+
+    /// El vídeo de ese fondo, si es uno y se quiere animado.
+    pub fn video(&self, del_tema: &[(String, PathBuf)], videos: &[(String, PathBuf)], monitor: &str) -> Option<PathBuf> {
+        let ruta = self.propio(monitor).or_else(|| tema::video_de(del_tema, videos, monitor))?;
+        (self.animado && tema::es_video(&ruta) && ruta.is_file()).then_some(ruta)
     }
 }
 
@@ -154,7 +170,7 @@ mod pruebas {
     #[test]
     fn ida_y_vuelta() {
         let mut o = Opciones { desenfocar: Desenfocar::Siempre, desenfoque: 12, brillo: 70, reloj: Lugar::Centro, tamano: 130, ..Default::default() };
-        o.musica = false;
+        (o.musica, o.animado) = (false, false);
         o.fondos.insert("DP-1".into(), "/a/b = c #1.png".into());
         assert_eq!(Opciones::de_texto(&o.a_texto()), o);
     }

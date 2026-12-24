@@ -24,19 +24,24 @@ pub fn a_srgb(v: f32) -> f32 {
     if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
 }
 
-/// `sigma` en píxeles de la imagen original. Cualquier valor cambia el resultado, también los menores de 1.
-pub fn desenfocar(imagen: &RgbaImage, sigma: f32) -> Lineal {
-    let (ancho, alto) = (imagen.width() as usize, imagen.height() as usize);
+/// Cuánto reducir para desenfocar con `sigma`, y qué sigma queda para la imagen reducida.
+pub fn plan(sigma: f32) -> (usize, f32) {
     let d = match sigma {
         s if s < 6.0 => 1,
         s if s < 14.0 => 2,
         s if s < 32.0 => 4,
         _ => 8,
     };
-    let chica = reducir(imagen, d);
     // Reducir y ampliar ya desenfocan un poco (1/12 y 1/3 de píxel de varianza): se descuenta.
     let varianza = (sigma / d as f32).powi(2) - if d > 1 { 1.0 / 12.0 + 1.0 / 3.0 } else { 0.0 };
-    let chica = gaussiano(chica, varianza.max(0.0).sqrt());
+    (d, varianza.max(0.0).sqrt())
+}
+
+/// `sigma` en píxeles de la imagen original. Cualquier valor cambia el resultado, también los menores de 1.
+pub fn desenfocar(imagen: &RgbaImage, sigma: f32) -> Lineal {
+    let (ancho, alto) = (imagen.width() as usize, imagen.height() as usize);
+    let (d, sigma) = plan(sigma);
+    let chica = gaussiano(reducir(imagen, d), sigma);
     if d == 1 { chica } else { ampliar(&chica, ancho, alto, d) }
 }
 

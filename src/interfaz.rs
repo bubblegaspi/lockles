@@ -58,12 +58,17 @@ pub struct Texturas {
     pub tarde: Option<Instant>,
     /// El fondo al que reemplaza: se ve debajo mientras tanto.
     pub previos: Option<[TextureId; 2]>,
+    /// El fondo animado, encima del fijo: en reposo y al escribir.
+    pub video: Option<[TextureId; 2]>,
+    /// Aparece mientras sea verdad y se va cuando deja de serlo.
+    pub video_visible: bool,
 }
 
 pub struct Vista {
     nacida: Instant,
     /// 1 en el monitor donde se escribe; al cambiar de monitor se funde uno mientras aparece el otro.
     foco: f32,
+    video: f32,
     ultimo: Instant,
     despierta: f32,
     puntos: f32,
@@ -166,6 +171,7 @@ impl Vista {
         Self {
             nacida: t,
             foco: 0.0,
+            video: 0.0,
             ultimo: t,
             despierta: 0.0,
             puntos: 0.0,
@@ -177,6 +183,11 @@ impl Vista {
             hora_previa: hora,
             cambio: None,
         }
+    }
+
+    /// Cuánto se ve del fondo animado, de 0 a 1.
+    pub fn video(&self) -> f32 {
+        self.video
     }
 
     /// `principal`: el monitor donde se escribe; los demás solo muestran el fondo y la hora.
@@ -201,6 +212,8 @@ impl Vista {
             self.cancion.clone_from(&e.cancion);
         }
 
+        sigue |= seguir(&mut self.video, if tex.video_visible { 1.0 } else { 0.0 }, dt, 7.0);
+
         let entrada = suave((t - self.nacida).as_secs_f32() / 0.35);
         sigue |= entrada < 1.0 || abriendo;
         let salida = if abriendo { 1.0 - suave((t - e.desde).as_secs_f32() / 0.22) } else { 1.0 };
@@ -218,13 +231,23 @@ impl Vista {
         if let Some(id) = tex.nitido {
             p.image(id, todo, uv, Color32::WHITE.gamma_multiply(llegada));
         }
+        let video = tex.video.filter(|_| self.video > 0.0);
+        if let Some([id, _]) = video {
+            p.image(id, todo, uv, Color32::WHITE.gamma_multiply(self.video));
+        }
         if self.despierta > 0.0 {
             match tex.borroso {
+                Some(_) if e.opciones.desenfocar != Desenfocar::Nunca && video.is_some() && self.video >= 1.0 => {
+                    p.image(video.unwrap()[1], todo, uv, Color32::WHITE.gamma_multiply(self.despierta));
+                }
                 Some(id) if e.opciones.desenfocar != Desenfocar::Nunca => {
                     if let Some([_, id]) = previos {
                         p.image(id, todo, uv, Color32::WHITE.gamma_multiply(self.despierta));
                     }
                     p.image(id, todo, uv, Color32::WHITE.gamma_multiply(llegada * self.despierta));
+                    if let Some([_, id]) = video {
+                        p.image(id, todo, uv, Color32::WHITE.gamma_multiply(self.video * self.despierta));
+                    }
                 }
                 // Sin desenfoque basta con oscurecer un poco para que se lea el campo.
                 _ => {

@@ -5,6 +5,7 @@ use egui_glow::{Painter, glow};
 use glow::HasContext;
 use khronos_egl as egl;
 use std::ffi::c_void;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
 use wayland_client::{Connection, Proxy, protocol::wl_surface::WlSurface};
 use wayland_egl::WlEglSurface;
@@ -26,6 +27,31 @@ pub struct Lienzo {
     pub pintor: Painter,
     pub ancho: u32,
     pub alto: u32,
+}
+
+/// Cómo está guardada una textura de otro proceso.
+pub struct Importar {
+    pub ancho: u32,
+    pub alto: u32,
+    pub formato: u32,
+    pub modificador: u64,
+    pub paso: u32,
+    pub inicio: u32,
+}
+
+/// Filtro lineal y bordes sin repetir, para la textura 2D activa.
+///
+/// # Safety
+/// El contexto de `gl` tiene que estar activo.
+pub unsafe fn sin_repetir(gl: &glow::Context) {
+    for (que, valor) in [
+        (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+        (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+        (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+        (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+    ] {
+        unsafe { gl.tex_parameter_i32(glow::TEXTURE_2D, que, valor as i32) };
+    }
 }
 
 impl Gl {
@@ -61,6 +87,42 @@ impl Gl {
             .create_context(pantalla, config, None, &[egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE])
             .map_err(|e| error("eglCreateContext", e))?;
         Ok(Self { egl, pantalla, config, contexto })
+    }
+
+    /// Una textura que pintó otro proceso, sin copiarla.
+    pub fn importar(&self, gl: &glow::Context, archivo: &OwnedFd, t: Importar) -> Result<glow::Texture, String> {
+        type Asociar = extern "system" fn(u32, *mut c_void);
+        let asociar = self.egl.get_proc_address("glEGLImageTargetTexture2DOES").ok_or("falta GL_OES_EGL_image")?;
+        // SAFETY: es la función de la extensión, con su firma.
+        let asociar = unsafe { std::mem::transmute::<extern "system" fn(), Asociar>(asociar) };
+        // EGL_LINUX_DMA_BUF_EXT y sus atributos, para un solo plano.
+        const DMABUF: egl::Enum = 0x3270;
+        let atributos = [
+            (egl::WIDTH as usize, t.ancho as usize),
+            (egl::HEIGHT as usize, t.alto as usize),
+            (0x3271, t.formato as usize),
+            (0x3272, archivo.as_raw_fd() as usize),
+            (0x3273, t.inicio as usize),
+            (0x3274, t.paso as usize),
+            (0x3443, (t.modificador & 0xffff_ffff) as usize),
+            (0x3444, (t.modificador >> 32) as usize),
+        ];
+        let atributos: Vec<egl::Attrib> = atributos.iter().flat_map(|(a, b)| [*a, *b]).chain([egl::ATTRIB_NONE]).collect();
+        // SAFETY: con este tipo de imagen EGL pide que contexto y origen sean nulos.
+        let (contexto, origen) = unsafe { (egl::Context::from_ptr(egl::NO_CONTEXT), egl::ClientBuffer::from_ptr(std::ptr::null_mut())) };
+        let imagen = self.egl.create_image(self.pantalla, contexto, DMABUF, origen, &atributos).map_err(|e| format!("eglCreateImage: {e}"))?;
+        // SAFETY: contexto activo. La textura conserva la memoria aunque se destruya la imagen.
+        let (textura, error) = unsafe {
+            while gl.get_error() != glow::NO_ERROR {}
+            let textura = gl.create_texture()?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(textura));
+            asociar(glow::TEXTURE_2D, imagen.as_ptr());
+            sin_repetir(gl);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            (textura, gl.get_error())
+        };
+        let _ = self.egl.destroy_image(self.pantalla, imagen);
+        if error == glow::NO_ERROR { Ok(textura) } else { Err(format!("textura compartida: error {error:#x} de OpenGL")) }
     }
 
     pub fn lienzo(&self, superficie: &WlSurface, ancho: u32, alto: u32) -> Result<Lienzo, String> {
@@ -118,14 +180,7 @@ impl Lienzo {
         let nueva = unsafe {
             let t = gl.create_texture().expect("glGenTextures");
             gl.bind_texture(glow::TEXTURE_2D, Some(t));
-            for (que, valor) in [
-                (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
-                (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
-                (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
-                (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
-            ] {
-                gl.tex_parameter_i32(glow::TEXTURE_2D, que, valor as i32);
-            }
+            sin_repetir(&gl);
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
             gl.tex_image_2d(
                 glow::TEXTURE_2D,

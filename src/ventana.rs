@@ -170,7 +170,7 @@ impl Ventana {
                     self.imagenes = Some(nuevas);
                     self.error = None;
                 }
-                Err(e) => self.error = Some(format!("No se pudo abrir la imagen: {e}")),
+                Err(e) => self.error = Some(format!("No se pudo abrir el fondo: {e}")),
             }
         }
     }
@@ -186,7 +186,7 @@ impl Ventana {
         let monitor = self.monitores[self.monitor].0.clone();
         let mut propio = o.fondos.contains_key(&monitor);
         let antes = propio;
-        segmentos(ui, &mut propio, &[(false, "El del tema"), (true, "Otra imagen")]);
+        segmentos(ui, &mut propio, &[(false, "El del tema"), (true, "Otro")]);
         if antes && !propio {
             o.fondos.remove(&monitor);
         }
@@ -201,6 +201,8 @@ impl Ventana {
                 ui.add(egui::Label::new(RichText::new(n.to_string_lossy()).weak()).truncate());
             }
         });
+
+        ui.checkbox(&mut o.animado, "Animado, si es un vídeo");
 
         ui.add_space(8.0);
         ui.label("Desenfocar");
@@ -300,7 +302,7 @@ fn elegir_imagen(ctx: egui::Context, enviar: Sender<(String, PathBuf)>, monitor:
     std::thread::spawn(move || {
         let elegida = rfd::FileDialog::new()
             .set_title(format!("Fondo de bloqueo para {monitor}"))
-            .add_filter("Imágenes", &["jpg", "jpeg", "png", "webp"])
+            .add_filter("Imágenes y vídeos", &["jpg", "jpeg", "png", "webp", "mp4", "mkv", "webm", "mov", "avi", "m4v", "gif"])
             .set_directory(carpeta)
             .pick_file();
         if let Some(ruta) = elegida {

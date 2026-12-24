@@ -12,6 +12,7 @@ pkill -USR1 candado       abre desde fuera (por ejemplo, desde otra TTY)
 
 - `src/bloqueo.rs`: cliente de Wayland, teclado, ratón y monitores. `src/interfaz.rs`: lo que se ve. `src/gl.rs`: EGL y texturas.
 - `src/fondo.rs`: fondos preparados en `~/.cache/candado`. `src/pam.rs`: comprobar la contraseña. `src/musica.rs`: playerctl.
+- `src/animado.rs`: fondos animados. Si el fondo es un vídeo, `telon` (`~/Proyectos/telon`) lo decodifica en otro proceso y entrega los cuadros; aquí se les da el mismo acabado que a la imagen. Primero se ve siempre la imagen, y si telon no está, falla o se cuelga, se queda. Tras una caída de candado se vuelve sin vídeo.
 - `src/tema.rs`: lee lo que ya usa el escritorio: `hyprlock-wallpapers.conf`, `hyprlock-colors.conf` y `~/.cache/osd-lock`.
 - `src/vigia.rs`: sigue los cambios de tema y de opciones con la pantalla ya bloqueada.
 - `src/opciones.rs`: `~/.config/candado/opciones`, un archivo de texto. `src/ventana.rs`: la ventana que lo edita.
