@@ -30,7 +30,26 @@ fn main() {
         cola.roundtrip(&mut Nada).unwrap();
         pausa();
     }
-    if a.get(4).is_some() {
+    // `arrastra x y`: aprieta aquí, va por el camino y suelta allí.
+    if a.get(4).is_some_and(|x| x == "arrastra") {
+        let hasta: Vec<u32> = a[5..7].iter().map(|x| x.parse().expect("número")).collect();
+        raton.button(0, 0x110, ButtonState::Pressed);
+        raton.frame();
+        for i in 0..=12 {
+            let va = |de: u32, a: u32| (de as f32 + (a as f32 - de as f32) * i as f32 / 12.0) as u32;
+            raton.motion_absolute(0, va(n[2], hasta[0]), va(n[3], hasta[1]), n[0], n[1]);
+            raton.frame();
+            cola.roundtrip(&mut Nada).unwrap();
+            pausa();
+        }
+        if a.get(7).is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(1500)); // para verlo a medio camino
+        }
+        raton.button(0, 0x110, ButtonState::Released);
+        raton.frame();
+        cola.roundtrip(&mut Nada).unwrap();
+        pausa();
+    } else if a.get(4).is_some() {
         for estado in [ButtonState::Pressed, ButtonState::Released] {
             raton.button(0, 0x110, estado);
             raton.frame();
