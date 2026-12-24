@@ -1,0 +1,975 @@
+//! El cliente de Wayland: pide el bloqueo, cubre cada monitor y recibe el teclado y el ratón.
+//!
+//! El orden importa: primero se bloquea con el fondo ya preparado (memoria compartida, sin GPU)
+//! y recién después se arranca OpenGL, que es lo lento.
+
+use crate::fondo::{self, Ajuste, Fondo};
+use crate::gl::{Gl, Lienzo};
+use crate::interfaz::{self, Accion, Estado, Fase, Texturas, Vista};
+use crate::musica::{self, LADO_CARATULA, Novedad};
+use crate::opciones::Opciones;
+use crate::{SALIDA_SIN_BLOQUEO, pam, tema, vigia};
+use egui::{Event, PointerButton, RawInput, Rect, Vec2, pos2};
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
+use smithay_client_toolkit::output::{OutputHandler, OutputInfo, OutputState};
+use smithay_client_toolkit::reexports::calloop::channel::{self, Sender};
+use smithay_client_toolkit::reexports::calloop::signals::{Signal, Signals};
+use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle, PostAction};
+use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState, SimpleGlobal};
+use smithay_client_toolkit::registry_handlers;
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers};
+use smithay_client_toolkit::seat::pointer::cursor_shape::CursorShapeManager;
+use smithay_client_toolkit::seat::pointer::{BTN_LEFT, PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::session_lock::{SessionLock, SessionLockHandler, SessionLockState, SessionLockSurface, SessionLockSurfaceConfigure};
+use smithay_client_toolkit::shm::{Shm, ShmHandler, raw::RawPool};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use wayland_client::globals::registry_queue_init;
+use wayland_client::protocol::{wl_buffer, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
+use wayland_client::{Connection, QueueHandle};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use zeroize::Zeroizing;
+
+/// Sin tocar nada durante este tiempo, el campo de contraseña se esconde.
+const REPOSO: Duration = Duration::from_secs(10);
+/// Reservado de una vez: si la cadena creciera, quedarían copias de la contraseña en memoria.
+const LARGO_CLAVE: usize = 512;
+
+struct Monitor {
+    salida: wl_output::WlOutput,
+    nombre: String,
+    superficie: SessionLockSurface,
+    vista_wl: Option<wp_viewport::WpViewport>,
+    /// Medida en puntos y en píxeles reales.
+    logica: (u32, u32),
+    real: (u32, u32),
+    fondo: Option<Fondo>,
+    /// De qué imagen y con qué ajustes es el fondo pedido.
+    pedido: Option<(PathBuf, Ajuste)>,
+    gl: Option<Dibujo>,
+    esperando_cuadro: bool,
+    sucio: bool,
+    eventos: Vec<Event>,
+}
+
+struct Dibujo {
+    lienzo: Lienzo,
+    egui: egui::Context,
+    vista: Vista,
+    texturas: Texturas,
+}
+
+enum Mensaje {
+    Clave(Result<(), String>),
+    Fondo(String, (PathBuf, Ajuste), Result<Fondo, String>),
+    Tipografia(Arc<egui::FontData>),
+}
+
+struct App {
+    inicio: Instant,
+    conexion: Connection,
+    qh: QueueHandle<Self>,
+    bucle: LoopHandle<'static, Self>,
+    registro: RegistryState,
+    asientos: SeatState,
+    salidas: OutputState,
+    compositor: CompositorState,
+    shm: Shm,
+    viewporter: SimpleGlobal<wp_viewporter::WpViewporter, 1>,
+    cursores: Option<CursorShapeManager>,
+    bloqueo: Option<SessionLock>,
+    monitores: Vec<Monitor>,
+    fondos: Vec<(String, PathBuf)>,
+
+    teclado: Option<wl_keyboard::WlKeyboard>,
+    puntero: Option<wl_pointer::WlPointer>,
+    forma: Option<WpCursorShapeDeviceV1>,
+    entrada_puntero: u32,
+    cursor: Option<Shape>,
+    teclas: Modifiers,
+
+    gl: Option<Gl>,
+    gl_fallo: bool,
+    clave: Zeroizing<String>,
+    estado: Estado,
+    principal: Option<wl_surface::WlSurface>,
+    ultima_actividad: Instant,
+    minuto: [char; 4],
+    caratula: Option<(String, Vec<u8>)>,
+    tipografia: Option<Arc<egui::FontData>>,
+    tipografia_pedida: bool,
+    mensajes: Sender<Mensaje>,
+    fin: Option<i32>,
+}
+
+/// Bloquea hasta que se abra. Devuelve el código de salida del proceso.
+pub fn bloquear(probar: Option<Duration>) -> i32 {
+    let inicio = Instant::now();
+    let Ok(conexion) = Connection::connect_to_env() else {
+        eprintln!("candado: no hay una sesión de Wayland");
+        return SALIDA_SIN_BLOQUEO;
+    };
+    let (globales, mut cola) = match registry_queue_init(&conexion) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("candado: {e}");
+            return SALIDA_SIN_BLOQUEO;
+        }
+    };
+    let qh: QueueHandle<App> = cola.handle();
+    let mut eventos: EventLoop<App> = EventLoop::try_new().expect("epoll");
+    let bucle = eventos.handle();
+    let (mensajes, recibir) = channel::channel();
+
+    let (Ok(compositor), Ok(shm)) = (CompositorState::bind(&globales, &qh), Shm::bind(&globales, &qh)) else {
+        eprintln!("candado: el compositor no ofrece lo básico (wl_compositor, wl_shm)");
+        return SALIDA_SIN_BLOQUEO;
+    };
+    let pedir = SessionLockState::new(&globales, &qh);
+    let mut app = App {
+        inicio,
+        conexion: conexion.clone(),
+        bucle: bucle.clone(),
+        registro: RegistryState::new(&globales),
+        asientos: SeatState::new(&globales, &qh),
+        salidas: OutputState::new(&globales, &qh),
+        compositor,
+        shm,
+        viewporter: SimpleGlobal::bind(&globales, &qh).expect("versión de wp_viewporter"),
+        cursores: CursorShapeManager::bind(&globales, &qh).ok(),
+        bloqueo: None,
+        monitores: Vec::new(),
+        fondos: tema::fondos(),
+        teclado: None,
+        puntero: None,
+        forma: None,
+        entrada_puntero: 0,
+        cursor: None,
+        teclas: Modifiers::default(),
+        gl: None,
+        gl_fallo: false,
+        clave: Zeroizing::new(String::with_capacity(LARGO_CLAVE)),
+        estado: Estado {
+            fase: Fase::Escribiendo,
+            desde: inicio,
+            letras: Vec::new(),
+            mayus: false,
+            despierto: false,
+            colores: tema::Colores::leer(),
+            opciones: Opciones::leer(),
+            clima: tema::clima(),
+            avisos: tema::avisos(),
+            cancion: None,
+        },
+        principal: None,
+        ultima_actividad: inicio,
+        minuto: interfaz::ahora().hora,
+        caratula: None,
+        tipografia: None,
+        tipografia_pedida: false,
+        mensajes,
+        fin: None,
+        qh: qh.clone(),
+    };
+
+    // Nombres y medidas de los monitores.
+    if let Err(e) = cola.roundtrip(&mut app) {
+        eprintln!("candado: {e}");
+        return SALIDA_SIN_BLOQUEO;
+    }
+    match pedir.lock(&qh) {
+        Ok(b) => app.bloqueo = Some(b),
+        Err(_) => {
+            eprintln!("candado: este compositor no permite bloquear la pantalla (ext-session-lock)");
+            return SALIDA_SIN_BLOQUEO;
+        }
+    }
+    for salida in app.salidas.outputs().collect::<Vec<_>>() {
+        app.cubrir(salida);
+    }
+
+    WaylandSource::new(conexion, cola).insert(bucle.clone()).expect("fuente de Wayland");
+    let fuente = |r: Result<_, _>| {
+        if r.is_err() {
+            eprintln!("candado: no se pudo agregar una fuente de eventos");
+        }
+    };
+    fuente(bucle.insert_source(recibir, |e, _, app: &mut App| {
+        if let channel::Event::Msg(m) = e {
+            app.mensaje(m);
+        }
+    }).map(drop).map_err(drop));
+    // `pkill -USR1 candado` abre, igual que con hyprlock: sirve desde una TTY si algo va mal.
+    fuente(match Signals::new(&[Signal::SIGUSR1]) {
+        Ok(s) => bucle.insert_source(s, |_, _, app: &mut App| app.abrir()).map(drop).map_err(drop),
+        Err(_) => Err(()),
+    });
+    fuente(bucle.insert_source(Timer::from_duration(Duration::from_secs(1)), |_, _, app: &mut App| {
+        app.cada_segundo();
+        TimeoutAction::ToDuration(Duration::from_secs(1))
+    }).map(drop).map_err(drop));
+    if let Some(v) = vigia::nuevo() {
+        fuente(bucle.insert_source(v, |_, archivo, app: &mut App| {
+            if vigia::leer(archivo) {
+                app.releer();
+            }
+            Ok(PostAction::Continue)
+        }).map(drop).map_err(drop));
+    }
+    if let Some(espera) = probar {
+        fuente(bucle.insert_source(Timer::from_duration(espera), |_, _, app: &mut App| {
+            app.abrir();
+            TimeoutAction::Drop
+        }).map(drop).map_err(drop));
+    }
+
+    while app.fin.is_none() {
+        if let Err(e) = eventos.dispatch(None, &mut app) {
+            eprintln!("candado: se perdió la conexión con el compositor: {e}");
+            return SALIDA_SIN_BLOQUEO;
+        }
+        app.arrancar_gl();
+    }
+    app.fin.unwrap_or(0)
+}
+
+impl App {
+    fn marca(&self, que: &str) {
+        if std::env::var_os("CANDADO_TIEMPOS").is_some() {
+            eprintln!("candado: {:>6.1} ms  {que}", self.inicio.elapsed().as_secs_f32() * 1000.0);
+        }
+    }
+
+    // ---- monitores
+
+    fn cubrir(&mut self, salida: wl_output::WlOutput) {
+        let Some(bloqueo) = &self.bloqueo else { return };
+        if self.monitores.iter().any(|m| m.salida == salida) {
+            return;
+        }
+        let superficie = self.compositor.create_surface(&self.qh);
+        let vista_wl = self.viewporter.get().ok().map(|v| v.get_viewport(&superficie, &self.qh, ()));
+        let superficie = bloqueo.create_lock_surface(superficie, &salida, &self.qh);
+        let nombre = self.salidas.info(&salida).and_then(|i| i.name).unwrap_or_default();
+        self.monitores.push(Monitor {
+            salida,
+            nombre,
+            superficie,
+            vista_wl,
+            logica: (0, 0),
+            real: (0, 0),
+            fondo: None,
+            pedido: None,
+            gl: None,
+            esperando_cuadro: false,
+            sucio: false,
+            eventos: Vec::new(),
+        });
+    }
+
+    fn indice(&self, superficie: &wl_surface::WlSurface) -> Option<usize> {
+        self.monitores.iter().position(|m| m.superficie.wl_surface() == superficie)
+    }
+
+    fn pedir_fondo(&mut self, i: usize) {
+        let m = &mut self.monitores[i];
+        let ajuste = (&self.estado.opciones).into();
+        let Some(ruta) = self.estado.opciones.fondo(&self.fondos, &m.nombre) else { return };
+        let (ancho, alto) = m.real;
+        m.pedido = Some((ruta.clone(), ajuste));
+        m.fondo = fondo::guardado(&ruta, ancho, alto, ajuste);
+        if m.fondo.is_none() {
+            let (nombre, enviar) = (m.nombre.clone(), self.mensajes.clone());
+            std::thread::spawn(move || {
+                let listo = fondo::preparar(&ruta, ancho, alto, ajuste);
+                let _ = enviar.send(Mensaje::Fondo(nombre, (ruta, ajuste), listo));
+            });
+        }
+    }
+
+    /// El primer cuadro, sin GPU: es lo que permite que el bloqueo sea inmediato.
+    fn primer_cuadro(&mut self, i: usize) {
+        let m = &self.monitores[i];
+        let (ancho, alto) = m.real;
+        let Ok(mut memoria) = RawPool::new(ancho as usize * alto as usize * 4, &self.shm) else {
+            eprintln!("candado: no hay memoria compartida para {}", m.nombre);
+            return;
+        };
+        let destino = memoria.mmap();
+        // Xbgr8888 en memoria es R, G, B, x: se copia tal cual. Si no está, se cambia el orden.
+        let directo = self.shm.formats().contains(&wl_shm::Format::Xbgr8888);
+        match &m.fondo {
+            Some(f) if directo => destino.copy_from_slice(&f.nitido),
+            Some(f) => {
+                for (d, o) in destino.chunks_exact_mut(4).zip(f.nitido.chunks_exact(4)) {
+                    d.copy_from_slice(&[o[2], o[1], o[0], 255]);
+                }
+            }
+            None => destino.chunks_exact_mut(4).for_each(|d| d.copy_from_slice(&[13, 13, 13, 255])),
+        }
+        let formato = if directo { wl_shm::Format::Xbgr8888 } else { wl_shm::Format::Xrgb8888 };
+        let bufer = memoria.create_buffer(0, ancho as i32, alto as i32, ancho as i32 * 4, formato, (), &self.qh);
+        let s = m.superficie.wl_surface();
+        s.attach(Some(&bufer), 0, 0);
+        s.damage_buffer(0, 0, ancho as i32, alto as i32);
+        s.commit();
+        bufer.destroy();
+    }
+
+    // ---- dibujo
+
+    fn arrancar_gl(&mut self) {
+        if self.gl_fallo || self.fin.is_some() || self.monitores.iter().all(|m| m.gl.is_some() || m.real.0 == 0) {
+            return;
+        }
+        if self.monitores.iter().any(|m| m.real.0 == 0) && self.gl.is_none() {
+            return; // primero se cubren todos
+        }
+        let _ = self.conexion.flush();
+        if self.gl.is_none() {
+            match Gl::nuevo(&self.conexion) {
+                Ok(gl) => self.gl = Some(gl),
+                Err(e) => return self.sin_gl(&e),
+            }
+            self.marca("OpenGL listo");
+            self.escuchar_musica();
+        }
+        for i in 0..self.monitores.len() {
+            let m = &mut self.monitores[i];
+            if m.gl.is_some() || m.real.0 == 0 {
+                continue;
+            }
+            match self.gl.as_ref().unwrap().lienzo(m.superficie.wl_surface(), m.real.0, m.real.1) {
+                Ok(lienzo) => {
+                    let egui = egui::Context::default();
+                    egui.set_fonts(interfaz::tipografias(self.tipografia.clone()));
+                    m.gl = Some(Dibujo { lienzo, egui, vista: Vista::nueva(), texturas: Texturas::default() });
+                }
+                Err(e) => return self.sin_gl(&e),
+            }
+            self.subir_fondo(i, false);
+            self.subir_caratula(i);
+            self.dibujar(i);
+        }
+        self.marca("interfaz visible");
+    }
+
+    /// Sin OpenGL queda el fondo a la vista y se puede escribir la contraseña a ciegas.
+    fn sin_gl(&mut self, error: &str) {
+        eprintln!("candado: sin OpenGL, se sigue solo con el fondo: {error}");
+        self.gl_fallo = true;
+    }
+
+    fn subir_fondo(&mut self, i: usize, tarde: bool) {
+        let m = &mut self.monitores[i];
+        let (Some(gl), Some(d)) = (&self.gl, &mut m.gl) else { return };
+        let Some(mut f) = m.fondo.take() else { return };
+        f.completar();
+        if gl.usar(&d.lienzo).is_err() {
+            return;
+        }
+        // El actual pasa a ser el previo, y el previo anterior deja su lugar al nuevo.
+        let libres = d.texturas.previos.take();
+        d.texturas.previos = d.texturas.nitido.zip(d.texturas.borroso).map(|(n, b)| [n, b]);
+        d.texturas.nitido = Some(d.lienzo.textura(libres.map(|l| l[0]), &f.nitido, f.ancho, f.alto));
+        d.texturas.borroso = Some(d.lienzo.textura(libres.map(|l| l[1]), &f.borroso, f.ancho, f.alto));
+        d.texturas.tarde = tarde.then(Instant::now);
+    }
+
+    fn subir_caratula(&mut self, i: usize) {
+        let (Some(gl), Some(d)) = (&self.gl, &mut self.monitores[i].gl) else { return };
+        let actual = self.estado.cancion.as_ref().map(|c| c.caratula.as_str());
+        match &self.caratula {
+            Some((direccion, pixeles)) if actual == Some(direccion) => {
+                if gl.usar(&d.lienzo).is_ok() {
+                    d.texturas.caratula = Some(d.lienzo.textura(d.texturas.caratula, pixeles, LADO_CARATULA, LADO_CARATULA));
+                }
+            }
+            // La textura vieja no se libera: son 150 KB y la próxima canción la reemplaza.
+            _ if actual.is_some() => d.texturas.caratula = None,
+            _ => {}
+        }
+    }
+
+    fn redibujar(&mut self) {
+        for i in 0..self.monitores.len() {
+            self.dibujar(i);
+        }
+    }
+
+    /// Dibuja ahora, o en cuanto el monitor pida otro cuadro.
+    fn dibujar(&mut self, i: usize) {
+        let principal = self.principal.as_ref().and_then(|s| self.indice(s)).unwrap_or(0) == i;
+        let m = &mut self.monitores[i];
+        if m.esperando_cuadro {
+            m.sucio = true;
+            return;
+        }
+        let (Some(gl), Some(d)) = (&self.gl, &mut m.gl) else { return };
+        m.sucio = false;
+        if let Err(e) = gl.usar(&d.lienzo) {
+            return eprintln!("candado: {e}");
+        }
+        let escala = m.real.0 as f32 / m.logica.0 as f32;
+        let mut entrada = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(m.logica.0 as f32, m.logica.1 as f32))),
+            time: Some(self.inicio.elapsed().as_secs_f64()),
+            events: std::mem::take(&mut m.eventos),
+            focused: true,
+            ..Default::default()
+        };
+        entrada.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(escala);
+        let mut resultado = None;
+        let mut cuadro = d.egui.run_ui(entrada, |ui| {
+            let r = d.vista.pintar(ui, &self.estado, principal, &d.texturas);
+            // egui puede repetir la pasada; un clic de la primera no se debe perder.
+            let previa = resultado.take().and_then(|p: interfaz::Salida| p.accion);
+            resultado = Some(interfaz::Salida { accion: r.accion.or(previa), ..r });
+        });
+        let formas = d.egui.tessellate(std::mem::take(&mut cuadro.shapes), cuadro.pixels_per_point);
+        d.lienzo.pintor.clear([d.lienzo.ancho, d.lienzo.alto], [0.0, 0.0, 0.0, 1.0]);
+        d.lienzo.pintor.paint_and_update_textures(
+            [d.lienzo.ancho, d.lienzo.alto],
+            cuadro.pixels_per_point,
+            &formas,
+            &mut cuadro.textures_delta,
+        );
+        let s = m.superficie.wl_surface();
+        s.frame(&self.qh, FrameCallbackData(s.clone()));
+        if let Err(e) = gl.mostrar(&d.lienzo) {
+            eprintln!("candado: {e}");
+            return;
+        }
+        m.esperando_cuadro = true;
+        let repetir = cuadro.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.repaint_delay < Duration::from_millis(20));
+        let Some(r) = resultado else { return };
+        m.sucio = r.sigue || repetir;
+        if principal && self.cursor.is_some() {
+            self.poner_cursor(Some(if r.sobre_boton { Shape::Pointer } else { Shape::Default }));
+        }
+        match r.accion {
+            Some(Accion::Enviar) => self.enviar(),
+            Some(Accion::Despertar) => self.despertar(),
+            Some(Accion::Musica(orden)) => {
+                if let Some(c) = &self.estado.cancion {
+                    musica::mandar(&c.reproductor, orden);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn poner_cursor(&mut self, forma: Option<Shape>) {
+        if self.cursor == forma {
+            return;
+        }
+        self.cursor = forma;
+        match (forma, &self.forma, &self.puntero) {
+            (Some(f), Some(d), _) => d.set_shape(self.entrada_puntero, f),
+            (None, _, Some(p)) => p.set_cursor(self.entrada_puntero, None, 0, 0),
+            _ => {}
+        }
+    }
+
+    // ---- contraseña
+
+    fn despertar(&mut self) {
+        self.ultima_actividad = Instant::now();
+        if !self.estado.despierto {
+            self.estado.despierto = true;
+            self.redibujar();
+        }
+    }
+
+    fn borrar_clave(&mut self) {
+        self.clave = Zeroizing::new(String::with_capacity(LARGO_CLAVE));
+        self.estado.letras.clear();
+    }
+
+    fn tecla(&mut self, tecla: KeyEvent, repetida: bool) {
+        if matches!(self.estado.fase, Fase::Comprobando | Fase::Abriendo) {
+            return;
+        }
+        self.ultima_actividad = Instant::now();
+        let ctrl = self.teclas.ctrl;
+        match tecla.keysym {
+            Keysym::Return | Keysym::KP_Enter => {
+                if !repetida {
+                    self.estado.despierto = true;
+                    self.enviar();
+                }
+            }
+            Keysym::Escape => {
+                self.borrar_clave();
+                self.estado.pasar_a(Fase::Escribiendo);
+                self.estado.despierto = false;
+            }
+            Keysym::BackSpace if ctrl => self.borrar_clave(),
+            Keysym::BackSpace => {
+                self.clave.pop();
+                self.estado.letras.pop();
+            }
+            Keysym::u | Keysym::U if ctrl => self.borrar_clave(),
+            _ => {
+                if ctrl || self.teclas.alt || self.teclas.logo {
+                    return;
+                }
+                let texto = Zeroizing::new(tecla.utf8.unwrap_or_default());
+                let mut nuevas = texto.chars().filter(|c| !c.is_control()).peekable();
+                if nuevas.peek().is_none() {
+                    return;
+                }
+                self.estado.despierto = true;
+                if self.estado.fase != Fase::Escribiendo {
+                    self.estado.pasar_a(Fase::Escribiendo);
+                }
+                for c in nuevas {
+                    if self.clave.len() + c.len_utf8() <= LARGO_CLAVE {
+                        self.clave.push(c);
+                        self.estado.letras.push(Instant::now());
+                    }
+                }
+                self.poner_cursor(None);
+            }
+        }
+        self.redibujar();
+    }
+
+    fn enviar(&mut self) {
+        if self.clave.is_empty() || matches!(self.estado.fase, Fase::Comprobando | Fase::Abriendo) {
+            return self.redibujar();
+        }
+        let clave = std::mem::replace(&mut self.clave, Zeroizing::new(String::with_capacity(LARGO_CLAVE)));
+        let enviar = self.mensajes.clone();
+        self.estado.pasar_a(Fase::Comprobando);
+        std::thread::spawn(move || {
+            let _ = enviar.send(Mensaje::Clave(pam::comprobar(clave)));
+        });
+        self.redibujar();
+    }
+
+    fn mensaje(&mut self, m: Mensaje) {
+        match m {
+            Mensaje::Clave(Ok(())) => {
+                self.estado.pasar_a(Fase::Abriendo);
+                self.redibujar();
+                let espera = Timer::from_duration(Duration::from_millis(if self.gl.is_some() { 230 } else { 0 }));
+                let puesto = self.bucle.insert_source(espera, |_, _, app: &mut App| {
+                    app.abrir();
+                    TimeoutAction::Drop
+                });
+                if puesto.is_err() {
+                    self.abrir();
+                }
+            }
+            Mensaje::Clave(Err(texto)) => {
+                self.borrar_clave();
+                self.ultima_actividad = Instant::now();
+                self.estado.pasar_a(Fase::Error(texto));
+                self.redibujar();
+            }
+            Mensaje::Fondo(nombre, pedido, Ok(f)) => {
+                self.marca("fondo preparado");
+                // Si mientras tanto cambió el tema otra vez, este ya no sirve.
+                let es = |m: &Monitor| m.nombre == nombre && m.real == (f.ancho, f.alto) && m.pedido.as_ref() == Some(&pedido);
+                if let Some(i) = self.monitores.iter().position(es) {
+                    self.monitores[i].fondo = Some(f);
+                    self.subir_fondo(i, true);
+                    self.dibujar(i);
+                }
+            }
+            Mensaje::Fondo(nombre, _, Err(e)) => eprintln!("candado: fondo de {nombre}: {e}"),
+            Mensaje::Tipografia(datos) => {
+                for d in self.monitores.iter().filter_map(|m| m.gl.as_ref()) {
+                    d.egui.set_fonts(interfaz::tipografias(Some(datos.clone())));
+                }
+                self.tipografia = Some(datos);
+                self.redibujar();
+            }
+        }
+    }
+
+    fn abrir(&mut self) {
+        if let Some(b) = self.bloqueo.take() {
+            b.unlock();
+            // Sin esperar la respuesta, el compositor podría ver morir al cliente antes que el desbloqueo.
+            let _ = self.conexion.roundtrip();
+            self.marca("abierto");
+        }
+        self.fin = Some(0);
+    }
+
+    // ---- lo que cambia solo
+
+    fn cada_segundo(&mut self) {
+        let mut cambio = false;
+        if self.estado.despierto
+            && self.clave.is_empty()
+            && matches!(self.estado.fase, Fase::Escribiendo | Fase::Error(_))
+            && self.ultima_actividad.elapsed() > REPOSO
+        {
+            self.estado.despierto = false;
+            self.estado.pasar_a(Fase::Escribiendo);
+            cambio = true;
+        }
+        // La hora se mira cada segundo, y no con una alarma, para que esté bien al volver de suspender.
+        let minuto = interfaz::ahora().hora;
+        if minuto != self.minuto {
+            self.minuto = minuto;
+            self.estado.clima = tema::clima();
+            cambio = true;
+        }
+        let avisos = tema::avisos();
+        if avisos != self.estado.avisos {
+            self.estado.avisos = avisos;
+            cambio = true;
+        }
+        if cambio {
+            self.redibujar();
+        }
+    }
+
+    /// El tema o las opciones cambiaron con la pantalla ya bloqueada.
+    fn releer(&mut self) {
+        self.estado.colores = tema::Colores::leer();
+        self.estado.opciones = Opciones::leer();
+        self.fondos = tema::fondos();
+        for i in 0..self.monitores.len() {
+            let m = &self.monitores[i];
+            let pedido = self.estado.opciones.fondo(&self.fondos, &m.nombre).map(|r| (r, Ajuste::from(&self.estado.opciones)));
+            if m.real.0 > 0 && pedido.is_some() && pedido != m.pedido {
+                self.pedir_fondo(i);
+                self.subir_fondo(i, true);
+            }
+        }
+        self.redibujar();
+    }
+
+    fn escuchar_musica(&mut self) {
+        if !self.estado.opciones.musica {
+            return;
+        }
+        let (enviar, recibir) = channel::channel();
+        musica::escuchar(enviar);
+        let _ = self.bucle.insert_source(recibir, |e, _, app: &mut App| {
+            let channel::Event::Msg(novedad) = e else { return };
+            match novedad {
+                Novedad::Cancion(nueva) => {
+                    // Una canción en pausa solo se muestra si sonaba con la pantalla ya bloqueada.
+                    let habia = app.estado.cancion.is_some();
+                    let nueva = nueva.filter(|c| c.suena || habia);
+                    if nueva == app.estado.cancion {
+                        return;
+                    }
+                    if let Some(c) = &nueva {
+                        app.buscar_tipografia(&format!("{}{}", c.titulo, c.artista));
+                    }
+                    app.estado.cancion = nueva;
+                }
+                Novedad::Caratula(direccion, pixeles) => app.caratula = Some((direccion, pixeles)),
+            }
+            for i in 0..app.monitores.len() {
+                app.subir_caratula(i);
+            }
+            app.redibujar();
+        });
+    }
+
+    /// Inter no tiene japonés, coreano, árabe...: si un título los usa, se busca una tipografía del sistema.
+    fn buscar_tipografia(&mut self, texto: &str) {
+        let Some(raro) = texto.chars().find(|&c| c as u32 >= 0x0530 && !(0x1E00..0x2E00).contains(&(c as u32))) else { return };
+        if std::mem::replace(&mut self.tipografia_pedida, true) {
+            return;
+        }
+        let enviar = self.mensajes.clone();
+        std::thread::spawn(move || {
+            let pedido = format!("sans-serif:charset={:x}", raro as u32);
+            let Ok(r) = std::process::Command::new("fc-match").args(["-f", "%{file}\n%{index}", &pedido]).output() else { return };
+            let r = String::from_utf8_lossy(&r.stdout).into_owned();
+            let Some((ruta, indice)) = r.split_once('\n') else { return };
+            if let Ok(datos) = std::fs::read(ruta) {
+                let mut f = egui::FontData::from_owned(datos);
+                f.index = indice.trim().parse::<u32>().unwrap_or(0) & 0xffff;
+                let _ = enviar.send(Mensaje::Tipografia(Arc::new(f)));
+            }
+        });
+    }
+}
+
+/// Los píxeles de verdad del monitor, también con escala fraccionaria o girado.
+fn medida_real(info: Option<OutputInfo>, logica: (u32, u32)) -> (u32, u32) {
+    let Some(info) = info else { return logica };
+    let modo = info.modes.iter().find(|m| m.current).map(|m| m.dimensions);
+    let girado = matches!(
+        info.transform,
+        wl_output::Transform::_90 | wl_output::Transform::_270 | wl_output::Transform::Flipped90 | wl_output::Transform::Flipped270
+    );
+    if let Some((a, b)) = modo {
+        let (a, b) = if girado { (b, a) } else { (a, b) };
+        let (ex, ey) = (a as f32 / logica.0 as f32, b as f32 / logica.1 as f32);
+        if a > 0 && b > 0 && (ex - ey).abs() < 0.02 {
+            return (a as u32, b as u32);
+        }
+    }
+    let e = info.scale_factor.max(1) as u32;
+    (logica.0 * e, logica.1 * e)
+}
+
+impl SessionLockHandler for App {
+    fn locked(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {
+        self.marca("bloqueado");
+    }
+
+    fn finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {
+        eprintln!("candado: el compositor no dejó bloquear (¿ya hay otra pantalla de bloqueo?)");
+        self.fin = Some(SALIDA_SIN_BLOQUEO);
+    }
+
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, superficie: SessionLockSurface, medida: SessionLockSurfaceConfigure, _: u32) {
+        let Some(i) = self.indice(superficie.wl_surface()) else { return };
+        let info = self.salidas.info(&self.monitores[i].salida);
+        let m = &mut self.monitores[i];
+        let logica = (medida.new_size.0.max(1), medida.new_size.1.max(1));
+        let real = if m.vista_wl.is_some() { medida_real(info, logica) } else { logica };
+        if let Some(v) = &m.vista_wl {
+            v.set_destination(logica.0 as i32, logica.1 as i32);
+        }
+        let cambio = m.real != real;
+        (m.logica, m.real) = (logica, real);
+        if cambio {
+            self.pedir_fondo(i);
+        }
+        if let Some(d) = &mut self.monitores[i].gl {
+            d.lienzo.medir(real.0, real.1);
+            // Hay que responder con un cuadro de la medida nueva aunque el anterior no se haya mostrado.
+            self.monitores[i].esperando_cuadro = false;
+            self.subir_fondo(i, false);
+            self.dibujar(i);
+        } else {
+            self.primer_cuadro(i);
+            self.marca("primer cuadro");
+        }
+    }
+}
+
+impl CompositorHandler for App {
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
+    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, superficie: &wl_surface::WlSurface, _: u32) {
+        let Some(i) = self.indice(superficie) else { return };
+        self.monitores[i].esperando_cuadro = false;
+        if self.monitores[i].sucio {
+            self.dibujar(i);
+        }
+    }
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+}
+
+impl OutputHandler for App {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.salidas
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, salida: wl_output::WlOutput) {
+        self.cubrir(salida);
+    }
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, salida: wl_output::WlOutput) {
+        let Some(i) = self.monitores.iter().position(|m| m.salida == salida) else { return };
+        let mut m = self.monitores.remove(i);
+        if let (Some(gl), Some(d)) = (&self.gl, m.gl.take()) {
+            gl.soltar(d.lienzo);
+        }
+        if let Some(v) = &m.vista_wl {
+            v.destroy();
+        }
+        if self.principal.as_ref() == Some(m.superficie.wl_surface()) {
+            self.principal = None;
+        }
+        self.redibujar();
+    }
+}
+
+impl SeatHandler for App {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.asientos
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, asiento: wl_seat::WlSeat, capacidad: Capability) {
+        match capacidad {
+            Capability::Keyboard if self.teclado.is_none() => {
+                let repetir = Box::new(|app: &mut App, _: &wl_keyboard::WlKeyboard, e: KeyEvent| app.tecla(e, true));
+                match self.asientos.get_keyboard_with_repeat(qh, &asiento, None, self.bucle.clone(), repetir) {
+                    Ok(t) => self.teclado = Some(t),
+                    Err(e) => eprintln!("candado: teclado: {e}"),
+                }
+            }
+            Capability::Pointer if self.puntero.is_none() => {
+                if let Ok(p) = self.asientos.get_pointer(qh, &asiento) {
+                    self.forma = self.cursores.as_ref().map(|c| c.get_shape_device(&p, qh));
+                    self.puntero = Some(p);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capacidad: Capability) {
+        match capacidad {
+            Capability::Keyboard => {
+                if let Some(t) = self.teclado.take() {
+                    t.release();
+                }
+            }
+            Capability::Pointer => {
+                if let Some(f) = self.forma.take() {
+                    f.destroy();
+                }
+                if let Some(p) = self.puntero.take() {
+                    p.release();
+                }
+            }
+            _ => {}
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl KeyboardHandler for App {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        superficie: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+        if self.principal.is_none() {
+            self.principal = Some(superficie.clone());
+            self.redibujar();
+        }
+    }
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
+        self.tecla(e, false);
+    }
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
+        self.tecla(e, true);
+    }
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
+        self.teclas = m;
+        if self.estado.mayus != m.caps_lock {
+            self.estado.mayus = m.caps_lock;
+            self.redibujar();
+        }
+    }
+}
+
+impl PointerHandler for App {
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, eventos: &[PointerEvent]) {
+        for e in eventos {
+            let Some(i) = self.indice(&e.surface) else { continue };
+            let donde = pos2(e.position.0 as f32, e.position.1 as f32);
+            let suceso = match e.kind {
+                PointerEventKind::Enter { serial } => {
+                    self.entrada_puntero = serial;
+                    // Al bloquear, el ratón quieto no se muestra.
+                    self.cursor = Some(Shape::Default);
+                    self.poner_cursor(None);
+                    if self.principal.as_ref() != Some(&e.surface) {
+                        self.principal = Some(e.surface.clone());
+                        self.redibujar();
+                    }
+                    Event::PointerMoved(donde)
+                }
+                PointerEventKind::Leave { .. } => Event::PointerGone,
+                PointerEventKind::Motion { .. } => {
+                    if self.cursor.is_none() {
+                        self.poner_cursor(Some(Shape::Default));
+                    }
+                    if self.estado.despierto {
+                        self.ultima_actividad = Instant::now();
+                    }
+                    Event::PointerMoved(donde)
+                }
+                PointerEventKind::Press { button: BTN_LEFT, .. } | PointerEventKind::Release { button: BTN_LEFT, .. } => Event::PointerButton {
+                    pos: donde,
+                    button: PointerButton::Primary,
+                    pressed: matches!(e.kind, PointerEventKind::Press { .. }),
+                    modifiers: egui::Modifiers::NONE,
+                },
+                _ => continue,
+            };
+            self.monitores[i].eventos.push(suceso);
+            self.dibujar(i);
+        }
+    }
+}
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl ProvidesRegistryState for App {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registro
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+impl AsMut<SimpleGlobal<wp_viewporter::WpViewporter, 1>> for App {
+    fn as_mut(&mut self) -> &mut SimpleGlobal<wp_viewporter::WpViewporter, 1> {
+        &mut self.viewporter
+    }
+}
+
+wayland_client::delegate_noop!(App: ignore wl_buffer::WlBuffer);
+wayland_client::delegate_noop!(App: ignore wp_viewport::WpViewport);
+wayland_client::delegate_noop!(App: ignore wp_viewporter::WpViewporter);
+smithay_client_toolkit::delegate_registry!(App);
+smithay_client_toolkit::delegate_dispatch2!(App);
+
+/// Nombre y píxeles reales de cada monitor, sin bloquear nada.
+pub fn medidas() -> Vec<(String, (u32, u32))> {
+    struct Consulta(RegistryState, OutputState);
+    impl OutputHandler for Consulta {
+        fn output_state(&mut self) -> &mut OutputState {
+            &mut self.1
+        }
+        fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+        fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+        fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    }
+    impl ProvidesRegistryState for Consulta {
+        fn registry(&mut self) -> &mut RegistryState {
+            &mut self.0
+        }
+        registry_handlers![OutputState];
+    }
+    smithay_client_toolkit::delegate_registry!(Consulta);
+    smithay_client_toolkit::delegate_dispatch2!(Consulta);
+
+    let Ok(conexion) = Connection::connect_to_env() else { return Vec::new() };
+    let Ok((globales, mut cola)) = registry_queue_init::<Consulta>(&conexion) else { return Vec::new() };
+    let qh = cola.handle();
+    let mut c = Consulta(RegistryState::new(&globales), OutputState::new(&globales, &qh));
+    if cola.roundtrip(&mut c).is_err() {
+        return Vec::new();
+    }
+    c.1.outputs()
+        .filter_map(|o| c.1.info(&o))
+        .filter_map(|i| {
+            let (a, b) = i.logical_size?;
+            Some((i.name.clone()?, medida_real(Some(i), (a.max(1) as u32, b.max(1) as u32))))
+        })
+        .collect()
+}

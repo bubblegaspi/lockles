@@ -1,0 +1,152 @@
+//! Contexto de OpenGL ES sobre las superficies de bloqueo, y el pintor de egui de cada monitor.
+
+use egui::TextureId;
+use egui_glow::{Painter, glow};
+use glow::HasContext;
+use khronos_egl as egl;
+use std::ffi::c_void;
+use std::sync::Arc;
+use wayland_client::{Connection, Proxy, protocol::wl_surface::WlSurface};
+use wayland_egl::WlEglSurface;
+
+const EGL_PLATFORM_WAYLAND: egl::Enum = 0x31D8;
+
+type Egl = egl::Instance<egl::Static>;
+
+pub struct Gl {
+    egl: Egl,
+    pantalla: egl::Display,
+    config: egl::Config,
+    contexto: egl::Context,
+}
+
+pub struct Lienzo {
+    superficie: egl::Surface,
+    ventana: WlEglSurface,
+    pub pintor: Painter,
+    pub ancho: u32,
+    pub alto: u32,
+}
+
+impl Gl {
+    pub fn nuevo(conexion: &Connection) -> Result<Self, String> {
+        let egl = egl::Instance::new(egl::Static);
+        let puntero = conexion.backend().display_ptr() as *mut c_void;
+        let error = |que: &str, e: egl::Error| format!("{que}: {e}");
+        // SAFETY: el puntero es el wl_display de la conexión, que vive tanto como el programa.
+        let pantalla = unsafe { egl.get_platform_display(EGL_PLATFORM_WAYLAND, puntero, &[egl::ATTRIB_NONE]) }
+            .map_err(|e| error("eglGetPlatformDisplay", e))?;
+        egl.initialize(pantalla).map_err(|e| error("eglInitialize", e))?;
+        egl.bind_api(egl::OPENGL_ES_API).map_err(|e| error("eglBindAPI", e))?;
+        let atributos = [
+            egl::SURFACE_TYPE,
+            egl::WINDOW_BIT,
+            egl::RENDERABLE_TYPE,
+            egl::OPENGL_ES3_BIT,
+            egl::RED_SIZE,
+            8,
+            egl::GREEN_SIZE,
+            8,
+            egl::BLUE_SIZE,
+            8,
+            egl::ALPHA_SIZE,
+            0,
+            egl::NONE,
+        ];
+        let config = egl
+            .choose_first_config(pantalla, &atributos)
+            .map_err(|e| error("eglChooseConfig", e))?
+            .ok_or("no hay una configuración de EGL que sirva")?;
+        let contexto = egl
+            .create_context(pantalla, config, None, &[egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE])
+            .map_err(|e| error("eglCreateContext", e))?;
+        Ok(Self { egl, pantalla, config, contexto })
+    }
+
+    pub fn lienzo(&self, superficie: &WlSurface, ancho: u32, alto: u32) -> Result<Lienzo, String> {
+        let ventana = WlEglSurface::new(superficie.id(), ancho as i32, alto as i32).map_err(|e| e.to_string())?;
+        // SAFETY: `ventana` se guarda junto a la superficie y se suelta después de ella.
+        let superficie = unsafe {
+            self.egl.create_platform_window_surface(self.pantalla, self.config, ventana.ptr() as *mut c_void, &[egl::ATTRIB_NONE])
+        }
+        .map_err(|e| format!("eglCreatePlatformWindowSurface: {e}"))?;
+        self.activar(superficie)?;
+        // El ritmo lo marcan los avisos de cuadro de Wayland, no la espera del controlador.
+        let _ = self.egl.swap_interval(self.pantalla, 0);
+        // SAFETY: el contexto acaba de quedar activo en este hilo.
+        let gl = unsafe {
+            glow::Context::from_loader_function(|n| self.egl.get_proc_address(n).map_or(std::ptr::null(), |f| f as *const c_void))
+        };
+        let pintor = Painter::new(Arc::new(gl), "", None, true).map_err(|e| e.to_string())?;
+        Ok(Lienzo { superficie, ventana, pintor, ancho, alto })
+    }
+
+    fn activar(&self, superficie: egl::Surface) -> Result<(), String> {
+        self.egl
+            .make_current(self.pantalla, Some(superficie), Some(superficie), Some(self.contexto))
+            .map_err(|e| format!("eglMakeCurrent: {e}"))
+    }
+
+    pub fn usar(&self, lienzo: &Lienzo) -> Result<(), String> {
+        self.activar(lienzo.superficie)
+    }
+
+    pub fn mostrar(&self, lienzo: &Lienzo) -> Result<(), String> {
+        self.egl.swap_buffers(self.pantalla, lienzo.superficie).map_err(|e| format!("eglSwapBuffers: {e}"))
+    }
+
+    pub fn soltar(&self, mut lienzo: Lienzo) {
+        if self.usar(&lienzo).is_ok() {
+            lienzo.pintor.destroy();
+        }
+        let _ = self.egl.make_current(self.pantalla, None, None, None);
+        let _ = self.egl.destroy_surface(self.pantalla, lienzo.superficie);
+    }
+}
+
+impl Lienzo {
+    pub fn medir(&mut self, ancho: u32, alto: u32) {
+        (self.ancho, self.alto) = (ancho, alto);
+        self.ventana.resize(ancho as i32, alto as i32, 0, 0);
+    }
+
+    /// Sube una imagen RGBA. El contexto de este lienzo tiene que estar activo.
+    pub fn textura(&mut self, anterior: Option<TextureId>, pixeles: &[u8], ancho: u32, alto: u32) -> TextureId {
+        let gl = self.pintor.gl().clone();
+        // SAFETY: `pixeles` mide ancho x alto x 4, como comprueba la línea siguiente.
+        assert_eq!(pixeles.len(), ancho as usize * alto as usize * 4);
+        let nueva = unsafe {
+            let t = gl.create_texture().expect("glGenTextures");
+            gl.bind_texture(glow::TEXTURE_2D, Some(t));
+            for (que, valor) in [
+                (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+            ] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, que, valor as i32);
+            }
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                ancho as i32,
+                alto as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(pixeles)),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            t
+        };
+        match anterior {
+            Some(id) => {
+                self.pintor.replace_native_texture(id, nueva);
+                id
+            }
+            None => self.pintor.register_native_texture(nueva),
+        }
+    }
+}

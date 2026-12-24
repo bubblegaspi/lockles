@@ -1,0 +1,41 @@
+[package]
+name = "candado"
+version = "0.1.0"
+edition = "2024"
+description = "Pantalla de bloqueo para Wayland (ext-session-lock) en Rust + egui"
+license = "MIT"
+
+[features]
+# Solo para las pruebas automáticas: la contraseña es "prueba" y no se consulta a PAM.
+# Nunca instalar un binario compilado con esto.
+pruebas = []
+
+[dependencies]
+calloop = { version = "0.14", features = ["signals"] }
+egui = { version = "0.38", default-features = false }
+egui_glow = { version = "0.38", default-features = false }
+eframe = { version = "0.38", default-features = false, features = ["glow", "wayland"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "rayon"] }
+khronos-egl = { version = "6", features = ["static"] }
+libc = "0.2"
+rayon = "1"
+rfd = "0.18"
+serde_json = "1"
+sha1_smol = "1"
+smithay-client-toolkit = { version = "0.21", features = ["system"] }
+wayland-client = "0.31"
+wayland-egl = "0.32"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+zeroize = { version = "1", features = ["std"] }
+
+[profile.release]
+incremental = true
+
+# Las imágenes se decodifican igual de rápido en las compilaciones de prueba.
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
+
+[dev-dependencies]
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
