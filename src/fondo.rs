@@ -8,6 +8,7 @@ use image::{RgbaImage, imageops};
 use rayon::prelude::*;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Cambiarla invalida lo guardado (al tocar el oscurecido, el desenfoque o el formato).
@@ -149,7 +150,9 @@ fn de_lineal(l: &Lineal, brillo: impl Fn(f32) -> f32 + Sync) -> Vec<u8> {
 
 fn guardar(destino: &Path, fondo: &Fondo) -> std::io::Result<()> {
     std::fs::create_dir_all(carpeta())?;
-    let temporal = destino.with_extension(format!("tmp{}", std::process::id()));
+    // Dos monitores pueden preparar la misma imagen a la vez.
+    static CUENTA: AtomicU32 = AtomicU32::new(0);
+    let temporal = destino.with_extension(format!("tmp{}-{}", std::process::id(), CUENTA.fetch_add(1, Ordering::Relaxed)));
     let mut f = std::fs::File::create(&temporal)?;
     f.write_all(&fondo.nitido)?;
     f.write_all(&fondo.borroso)?;
