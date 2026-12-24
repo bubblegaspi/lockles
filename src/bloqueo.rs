@@ -127,6 +127,8 @@ struct App {
     tipografia: Option<Arc<egui::FontData>>,
     tipografia_pedida: bool,
     mensajes: Sender<Mensaje>,
+    /// Ya se entró: no se dibuja nada más, para que el compositor pueda cerrarse sin cuadros a medias.
+    quieto: bool,
     fin: Option<i32>,
 }
 
@@ -205,6 +207,7 @@ pub fn bloquear(probar: Option<Duration>, acceso: Option<Acceso>) -> i32 {
         tipografia: None,
         tipografia_pedida: false,
         mensajes,
+        quieto: false,
         fin: None,
         qh: qh.clone(),
     };
@@ -572,7 +575,7 @@ impl App {
     fn dibujar(&mut self, i: usize) {
         let principal = self.principal.as_ref().and_then(|s| self.indice(s)).unwrap_or(0) == i;
         let m = &mut self.monitores[i];
-        if m.esperando_cuadro {
+        if m.esperando_cuadro || self.quieto {
             m.sucio = true;
             return;
         }
@@ -812,8 +815,9 @@ impl App {
 
     fn abrir(&mut self) {
         if let Some(salir) = self.estado.acceso.as_ref().and_then(|a| a.salir.as_ref()) {
-            self.marca("dentro");
-            return salir();
+            salir();
+            self.quieto = true;
+            return self.marca("dentro");
         }
         if let Some(b) = self.bloqueo.take() {
             b.unlock();
