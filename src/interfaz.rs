@@ -903,23 +903,19 @@ fn energia(ui: &mut Ui, c: &Pincel, caja: Rect) -> (Option<Accion>, bool) {
         let trazo = Stroke::new(2.2 * k, color);
         let arco = |centro: Pos2, radio: f32, de: f32, a: f32| (0..=32).map(|n| centro + egui::Vec2::angled(de + (a - de) * n as f32 / 32.0) * radio * k).collect::<Vec<_>>();
         match que {
-            // Una luna: el borde de fuera y, de vuelta, el de otro círculo que la muerde.
+            // Una luna: un círculo de radio 9 mordido por otro de radio 7, con su centro 5 arriba a la derecha.
             Energia::Suspender => {
-                let mut puntos = arco(centro, 9.0, -0.32 * PI, -1.68 * PI + 0.5 * PI);
-                let (a, b) = (puntos[puntos.len() - 1], puntos[0]);
-                let control = centro + vec2(1.4, -1.4) * k;
-                puntos.extend((1..16).map(|n| {
-                    let t = n as f32 / 16.0;
-                    let mezcla = |x: f32, y: f32, z: f32| (1.0 - t) * (1.0 - t) * x + 2.0 * t * (1.0 - t) * y + t * t * z;
-                    pos2(mezcla(a.x, control.x, b.x), mezcla(a.y, control.y, b.y))
-                }));
+                let corte = ((81.0 + 25.0 - 49.0) / 90.0f32).acos();
+                let mut puntos = arco(centro, 9.0, -PI / 4.0 + corte, 1.75 * PI - corte);
+                let otro = centro + egui::Vec2::angled(-PI / 4.0) * 5.0 * k;
+                let (a, b) = ((puntos[0] - otro).angle(), (puntos[32] - otro).angle());
+                puntos.extend(&arco(otro, 7.0, b + if b < a { TAU } else { 0.0 }, a)[1..32]);
                 p.add(Shape::closed_line(puntos, trazo));
             }
             Energia::Reiniciar => {
-                let puntos = arco(centro, 8.6, -0.25 * PI, 1.45 * PI);
-                let punta = puntos[0];
-                p.add(Shape::line(puntos, trazo));
-                p.add(Shape::line(vec![punta + vec2(0.6, -6.6) * k, punta + vec2(0.6, 0.4) * k, punta + vec2(-6.4, 0.4) * k], trazo));
+                let punta = centro + vec2(8.4, -3.8) * k;
+                p.add(Shape::line(arco(centro, 9.2, 0.13 * PI - TAU, -0.135 * PI), trazo));
+                p.add(Shape::line(vec![punta + vec2(0.0, -5.2) * k, punta, punta + vec2(-5.2, 0.0) * k], trazo));
             }
             Energia::Apagar => {
                 p.add(Shape::line(arco(centro, 8.6, -0.28 * PI, 1.28 * PI), trazo));

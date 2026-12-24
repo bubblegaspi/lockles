@@ -25,5 +25,6 @@ pub struct Acceso {
     pub energia: fn(Energia),
     /// Ya se entró y la pantalla terminó de irse. Queda el fondo a la vista hasta que se cierre el compositor:
     /// sin una sesión detrás, desbloquear dejaría un escritorio vacío.
-    pub salir: Box<dyn Fn()>,
+    /// Sin esto se desbloquea, como candado: para verla desde una sesión abierta.
+    pub salir: Option<Box<dyn Fn()>>,
 }

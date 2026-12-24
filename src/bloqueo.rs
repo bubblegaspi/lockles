@@ -811,9 +811,9 @@ impl App {
     }
 
     fn abrir(&mut self) {
-        if let Some(a) = &self.estado.acceso {
+        if let Some(salir) = self.estado.acceso.as_ref().and_then(|a| a.salir.as_ref()) {
             self.marca("dentro");
-            return (a.salir)();
+            return salir();
         }
         if let Some(b) = self.bloqueo.take() {
             b.unlock();
