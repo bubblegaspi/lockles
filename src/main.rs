@@ -61,6 +61,9 @@ fn pantalla(probar: Option<Duration>) -> ExitCode {
     unsafe {
         libc::signal(libc::SIGUSR1, libc::SIG_DFL);
         libc::prctl(libc::PR_SET_DUMPABLE, 0);
+        // El cerrojo de `unico` lo guarda esta pantalla, pero no lo que lance (música, tipografías, vídeo): si
+        // algo de eso la sobreviviera, el próximo bloqueo creería que ya hay uno.
+        libc::close_range(3, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC as i32);
     }
     // Salir de golpe: no hay nada que guardar y así no se espera a OpenGL ni a los hilos.
     std::process::exit(bloqueo::bloquear(probar))
