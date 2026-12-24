@@ -137,13 +137,13 @@ struct App {
 pub fn bloquear(probar: Option<Duration>, acceso: Option<Acceso>) -> i32 {
     let inicio = Instant::now();
     let Ok(conexion) = Connection::connect_to_env() else {
-        eprintln!("candado: no hay una sesión de Wayland");
+        eprintln!("lockles: no hay una sesión de Wayland");
         return SALIDA_SIN_BLOQUEO;
     };
     let (globales, mut cola) = match registry_queue_init(&conexion) {
         Ok(x) => x,
         Err(e) => {
-            eprintln!("candado: {e}");
+            eprintln!("lockles: {e}");
             return SALIDA_SIN_BLOQUEO;
         }
     };
@@ -153,7 +153,7 @@ pub fn bloquear(probar: Option<Duration>, acceso: Option<Acceso>) -> i32 {
     let (mensajes, recibir) = channel::channel();
 
     let (Ok(compositor), Ok(shm)) = (CompositorState::bind(&globales, &qh), Shm::bind(&globales, &qh)) else {
-        eprintln!("candado: el compositor no ofrece lo básico (wl_compositor, wl_shm)");
+        eprintln!("lockles: el compositor no ofrece lo básico (wl_compositor, wl_shm)");
         return SALIDA_SIN_BLOQUEO;
     };
     let pedir = SessionLockState::new(&globales, &qh);
@@ -214,13 +214,13 @@ pub fn bloquear(probar: Option<Duration>, acceso: Option<Acceso>) -> i32 {
 
     // Nombres y medidas de los monitores.
     if let Err(e) = cola.roundtrip(&mut app) {
-        eprintln!("candado: {e}");
+        eprintln!("lockles: {e}");
         return SALIDA_SIN_BLOQUEO;
     }
     match pedir.lock(&qh) {
         Ok(b) => app.bloqueo = Some(b),
         Err(_) => {
-            eprintln!("candado: este compositor no permite bloquear la pantalla (ext-session-lock)");
+            eprintln!("lockles: este compositor no permite bloquear la pantalla (ext-session-lock)");
             return SALIDA_SIN_BLOQUEO;
         }
     }
@@ -236,7 +236,7 @@ pub fn bloquear(probar: Option<Duration>, acceso: Option<Acceso>) -> i32 {
     WaylandSource::new(conexion, cola).insert(bucle.clone()).expect("fuente de Wayland");
     let fuente = |r: Result<_, _>| {
         if r.is_err() {
-            eprintln!("candado: no se pudo agregar una fuente de eventos");
+            eprintln!("lockles: no se pudo agregar una fuente de eventos");
         }
     };
     fuente(bucle.insert_source(recibir, |e, _, app: &mut App| {
@@ -244,7 +244,7 @@ pub fn bloquear(probar: Option<Duration>, acceso: Option<Acceso>) -> i32 {
             app.mensaje(m);
         }
     }).map(drop).map_err(drop));
-    // `pkill -USR1 candado` abre, igual que con hyprlock: sirve desde una TTY si algo va mal.
+    // `pkill -USR1 lockles` abre, igual que con hyprlock: sirve desde una TTY si algo va mal.
     if app.estado.acceso.is_none() {
         fuente(match Signals::new(&[Signal::SIGUSR1]) {
             Ok(s) => bucle.insert_source(s, |_, _, app: &mut App| app.abrir()).map(drop).map_err(drop),
@@ -274,7 +274,7 @@ pub fn bloquear(probar: Option<Duration>, acceso: Option<Acceso>) -> i32 {
 
     while app.fin.is_none() {
         if let Err(e) = eventos.dispatch(None, &mut app) {
-            eprintln!("candado: se perdió la conexión con el compositor: {e}");
+            eprintln!("lockles: se perdió la conexión con el compositor: {e}");
             return SALIDA_SIN_BLOQUEO;
         }
         app.arrancar_gl();
@@ -292,8 +292,8 @@ fn leer_opciones(acceso: Option<&Acceso>) -> Opciones {
 
 impl App {
     fn marca(&self, que: &str) {
-        if std::env::var_os("CANDADO_TIEMPOS").is_some() {
-            eprintln!("candado: {:>6.1} ms  {que}", self.inicio.elapsed().as_secs_f32() * 1000.0);
+        if std::env::var_os("LOCKLES_TIEMPOS").is_some() {
+            eprintln!("lockles: {:>6.1} ms  {que}", self.inicio.elapsed().as_secs_f32() * 1000.0);
         }
     }
 
@@ -351,7 +351,7 @@ impl App {
         let m = &self.monitores[i];
         let (ancho, alto) = m.real;
         let Ok(mut memoria) = RawPool::new(ancho as usize * alto as usize * 4, &self.shm) else {
-            eprintln!("candado: no hay memoria compartida para {}", m.nombre);
+            eprintln!("lockles: no hay memoria compartida para {}", m.nombre);
             return;
         };
         let destino = memoria.mmap();
@@ -420,7 +420,7 @@ impl App {
 
     /// Sin OpenGL queda el fondo a la vista y se puede escribir la contraseña a ciegas.
     fn sin_gl(&mut self, error: &str) {
-        eprintln!("candado: sin OpenGL, se sigue solo con el fondo: {error}");
+        eprintln!("lockles: sin OpenGL, se sigue solo con el fondo: {error}");
         self.gl_fallo = true;
     }
 
@@ -453,7 +453,7 @@ impl App {
             let medida = m.real;
             let proyector = ruta.and_then(|ruta| {
                 let ya = self.proyectores.iter().find(|p| p.ruta == ruta && p.medida == medida).map(|p| p.id);
-                ya.or_else(|| self.lanzar(&ruta, medida).inspect_err(|e| eprintln!("candado: fondo animado: {e}")).ok())
+                ya.or_else(|| self.lanzar(&ruta, medida).inspect_err(|e| eprintln!("lockles: fondo animado: {e}")).ok())
             });
             let m = &mut self.monitores[i];
             if m.proyector != proyector {
@@ -490,7 +490,7 @@ impl App {
     fn cuadro_de_video(&mut self, id: u64) -> PostAction {
         let Some(n) = self.proyectores.iter().position(|p| p.id == id) else { return PostAction::Remove };
         if let Err(e) = self.pintar_video(n) {
-            eprintln!("candado: fondo animado: {e}");
+            eprintln!("lockles: fondo animado: {e}");
             let p = self.proyectores.remove(n);
             self.soltar_video(p);
             for i in 0..self.monitores.len() {
@@ -582,7 +582,7 @@ impl App {
         let (Some(gl), Some(d)) = (&self.gl, &mut m.gl) else { return };
         m.sucio = false;
         if let Err(e) = gl.usar(&d.lienzo) {
-            return eprintln!("candado: {e}");
+            return eprintln!("lockles: {e}");
         }
         let escala = m.real.0 as f32 / m.logica.0 as f32;
         let mut entrada = RawInput {
@@ -611,7 +611,7 @@ impl App {
         let s = m.superficie.wl_surface();
         s.frame(&self.qh, FrameCallbackData(s.clone()));
         if let Err(e) = gl.mostrar(&d.lienzo) {
-            eprintln!("candado: {e}");
+            eprintln!("lockles: {e}");
             return;
         }
         m.esperando_cuadro = true;
@@ -791,7 +791,7 @@ impl App {
                     self.dibujar(i);
                 }
             }
-            Mensaje::Fondo(nombre, _, Err(e)) => eprintln!("candado: fondo de {nombre}: {e}"),
+            Mensaje::Fondo(nombre, _, Err(e)) => eprintln!("lockles: fondo de {nombre}: {e}"),
             Mensaje::Letras(nombres, letras) => {
                 let o = &self.estado.opciones;
                 if nombres == [o.letra_reloj.clone(), o.letra.clone()] {
@@ -963,7 +963,7 @@ impl SessionLockHandler for App {
     }
 
     fn finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {
-        eprintln!("candado: el compositor no dejó bloquear (¿ya hay otra pantalla de bloqueo?)");
+        eprintln!("lockles: el compositor no dejó bloquear (¿ya hay otra pantalla de bloqueo?)");
         self.fin = Some(SALIDA_SIN_BLOQUEO);
     }
 
@@ -1052,7 +1052,7 @@ impl SeatHandler for App {
                 let repetir = Box::new(|app: &mut App, _: &wl_keyboard::WlKeyboard, e: KeyEvent| app.tecla(e, true));
                 match self.asientos.get_keyboard_with_repeat(qh, &asiento, None, self.bucle.clone(), repetir) {
                     Ok(t) => self.teclado = Some(t),
-                    Err(e) => eprintln!("candado: teclado: {e}"),
+                    Err(e) => eprintln!("lockles: teclado: {e}"),
                 }
             }
             Capability::Pointer if self.puntero.is_none() => {

@@ -142,7 +142,7 @@ impl Sombras {
             }
             // SAFETY: egui llama con su contexto activo.
             if let Err(e) = unsafe { m.pintar(pintor, &info, &s) } {
-                eprintln!("candado: sin sombras: {e}");
+                eprintln!("lockles: sin sombras: {e}");
                 m.fallo = true;
             }
         };

@@ -1,7 +1,7 @@
-//! Fondos animados. `telon` decodifica el vídeo en otro proceso y entrega cada cuadro en memoria de la
+//! Fondos animados. `papples` decodifica el vídeo en otro proceso y entrega cada cuadro en memoria de la
 //! tarjeta; aquí solo se le da el mismo acabado que a la imagen fija (ver `fondo::acabar`).
 //!
-//! Nada de esto hace falta para bloquear ni para abrir: si telon no está, falla o se cuelga, no llegan
+//! Nada de esto hace falta para bloquear ni para abrir: si papples no está, falla o se cuelga, no llegan
 //! cuadros y se sigue viendo la imagen.
 
 use crate::desenfoque;
@@ -24,7 +24,7 @@ const CABECERA: usize = 48;
 /// La imagen fija de un vídeo es su cuadro del segundo 1: se empieza por ahí para que no se note el paso.
 pub const DESDE: f32 = 1.0;
 
-/// Un vídeo que decodifica telon. Lo comparten los monitores con la misma medida.
+/// Un vídeo que decodifica papples. Lo comparten los monitores con la misma medida.
 pub struct Proyector {
     pub id: u64,
     pub ruta: PathBuf,
@@ -37,12 +37,12 @@ pub struct Proyector {
 }
 
 impl Proyector {
-    /// Hay que llamarlo desde el hilo principal: telon muere con el hilo que lo lanza.
+    /// Hay que llamarlo desde el hilo principal: papples muere con el hilo que lo lanza.
     pub fn nuevo(id: u64, ruta: &Path, medida: (u32, u32)) -> Result<Self, String> {
-        let telon = buscar_telon().ok_or("telon no está instalado")?;
+        let papples = buscar_papples().ok_or("papples no está instalado")?;
         let (enchufe, suyo) = UnixStream::pair().map_err(|e| e.to_string())?;
         enchufe.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let mut orden = Command::new(telon);
+        let mut orden = Command::new(papples);
         orden.arg("--cuadros").arg(ruta).args([medida.0.to_string(), medida.1.to_string(), DESDE.to_string()]);
         orden.stdin(Stdio::from(OwnedFd::from(suyo))).stdout(Stdio::null());
         // SAFETY: las dos llamadas se pueden hacer entre fork y exec. Que no herede nada más, sobre todo el
@@ -54,7 +54,7 @@ impl Proyector {
                 Ok(())
             });
         }
-        let proceso = orden.spawn().map_err(|e| format!("telon: {e}"))?;
+        let proceso = orden.spawn().map_err(|e| format!("papples: {e}"))?;
         Ok(Self { id, ruta: ruta.to_owned(), medida, proceso, enchufe, texturas: Vec::new(), delante: None, pausado: false })
     }
 
@@ -71,11 +71,11 @@ impl Proyector {
         let mut datos = [0u8; 64];
         loop {
             match self.enchufe.read(&mut datos) {
-                Ok(0) => return Err("telon terminó".into()),
+                Ok(0) => return Err("papples terminó".into()),
                 Ok(n) => {
                     for &i in &datos[..n] {
                         if i as usize >= TEXTURAS {
-                            return Err("telon mandó algo que no se entiende".into());
+                            return Err("papples mandó algo que no se entiende".into());
                         }
                         // La que estaba delante se devuelve: su cuadro ya se dibujó.
                         if let Some(vieja) = self.delante.replace(i) {
@@ -101,7 +101,7 @@ impl Proyector {
             Err(e) => return Err(e.to_string()),
         };
         if leido == 0 {
-            return Err("telon terminó sin mandar nada".into());
+            return Err("papples terminó sin mandar nada".into());
         }
         let archivos: Vec<OwnedFd> = aparte
             .drain()
@@ -110,7 +110,7 @@ impl Proyector {
             .collect();
         let numero = |i: usize| u32::from_ne_bytes(datos[i..i + 4].try_into().unwrap());
         if leido != CABECERA || archivos.len() != TEXTURAS || &datos[..4] != b"TEL1" || (numero(4), numero(8)) != self.medida {
-            return Err("telon es de otra versión".into());
+            return Err("papples es de otra versión".into());
         }
         let modificador = u64::from_ne_bytes(datos[16..24].try_into().unwrap());
         for (i, archivo) in archivos.iter().enumerate() {
@@ -122,7 +122,7 @@ impl Proyector {
     }
 
     fn mandar(&mut self, orden: u8) -> Result<(), String> {
-        self.enchufe.write_all(&[orden]).map_err(|e| format!("telon: {e}"))
+        self.enchufe.write_all(&[orden]).map_err(|e| format!("papples: {e}"))
     }
 
     pub fn pausar(&mut self, si: bool) {
@@ -142,10 +142,10 @@ impl Proyector {
     }
 }
 
-/// Al lado de candado, o donde se instala.
-fn buscar_telon() -> Option<PathBuf> {
-    let aqui = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("telon")));
-    [aqui, Some(crate::tema::casa().join(".local/bin/telon"))].into_iter().flatten().find(|p| p.is_file())
+/// Al lado de lockles, o donde se instala.
+fn buscar_papples() -> Option<PathBuf> {
+    let aqui = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("papples")));
+    [aqui, Some(crate::tema::casa().join(".local/bin/papples"))].into_iter().flatten().find(|p| p.is_file())
 }
 
 const VERTICES: &str = "#version 300 es

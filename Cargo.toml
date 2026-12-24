@@ -1,5 +1,5 @@
 [package]
-name = "candado"
+name = "lockles"
 version = "0.1.0"
 edition = "2024"
 description = "Pantalla de bloqueo para Wayland (ext-session-lock) en Rust + egui"
@@ -30,7 +30,7 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 zeroize = { version = "1", features = ["std"] }
 
 [lib]
-name = "candado"
+name = "lockles"
 
 [profile.release]
 incremental = true

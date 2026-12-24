@@ -1,4 +1,4 @@
-//! `candado opciones`: los ajustes, junto a una vista previa que dibuja el mismo código que la pantalla real.
+//! `lockles opciones`: los ajustes, junto a una vista previa que dibuja el mismo código que la pantalla real.
 
 use crate::fondo::{self, Ajuste, Fondo};
 use crate::interfaz::{self, Accion, Estado, Fase, Texturas, Vista};
@@ -64,24 +64,24 @@ struct Ventana {
 pub fn abrir() -> ExitCode {
     let monitores = bloqueo::medidas();
     if monitores.is_empty() {
-        eprintln!("candado: no se encontraron monitores");
+        eprintln!("lockles: no se encontraron monitores");
         return ExitCode::FAILURE;
     }
     let marco = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Candado: opciones")
-            .with_app_id("candado")
+            .with_title("lockles: opciones")
+            .with_app_id("lockles")
             .with_inner_size([1180.0, 660.0])
             .with_min_inner_size([860.0, 520.0]),
         ..Default::default()
     };
-    match eframe::run_native("candado", marco, Box::new(|cc| Ok(Box::new(Ventana::nueva(cc, monitores))))) {
+    match eframe::run_native("lockles", marco, Box::new(|cc| Ok(Box::new(Ventana::nueva(cc, monitores))))) {
         Ok(()) => {
             // Con la ventana ya cerrada, para que el próximo bloqueo no espere nada.
             crate::preparar()
         }
         Err(e) => {
-            eprintln!("candado: {e}");
+            eprintln!("lockles: {e}");
             ExitCode::FAILURE
         }
     }

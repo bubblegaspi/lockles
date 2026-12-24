@@ -1,4 +1,4 @@
-//! Lo que comparten la pantalla de bloqueo (`candado`) y la de inicio de sesión (`umbral`).
+//! Lo que comparten la pantalla de bloqueo (`lockles`) y la de inicio de sesión (`loggles`).
 
 pub mod acceso;
 mod animado;
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 pub const SALIDA_SIN_BLOQUEO: i32 = 3;
 
 /// Tras una caída, lo que no hace falta para bloquear se deja fuera.
-pub const SIN_VIDEO: &str = "CANDADO_SIN_VIDEO";
+pub const SIN_VIDEO: &str = "LOCKLES_SIN_VIDEO";
 
 /// Lo primero que hace el proceso que recibe la contraseña, antes de crear hilos.
 pub fn proteger() {
@@ -41,10 +41,10 @@ pub fn proteger() {
 /// Lanza la pantalla (este mismo programa con `argumentos`) y la vuelve a lanzar si se cae. Mientras tanto el compositor deja todo tapado.
 pub fn vigilar(argumentos: &[String]) -> ExitCode {
     let Some(_unico) = unico() else {
-        eprintln!("candado: la pantalla ya está bloqueada");
+        eprintln!("lockles: la pantalla ya está bloqueada");
         return ExitCode::SUCCESS;
     };
-    let programa = std::env::current_exe().unwrap_or_else(|_| "candado".into());
+    let programa = std::env::current_exe().unwrap_or_else(|_| "lockles".into());
     let mut caidas = 0;
     loop {
         let inicio = Instant::now();
@@ -56,11 +56,11 @@ pub fn vigilar(argumentos: &[String]) -> ExitCode {
         match orden.status().map(|e| e.code()) {
             Ok(Some(0)) => return ExitCode::SUCCESS,
             Ok(Some(SALIDA_SIN_BLOQUEO)) => return ExitCode::from(SALIDA_SIN_BLOQUEO as u8),
-            otro => eprintln!("candado: la pantalla se cayó ({otro:?}), se lanza de nuevo sin fondo animado"),
+            otro => eprintln!("lockles: la pantalla se cayó ({otro:?}), se lanza de nuevo sin fondo animado"),
         }
         caidas = if inicio.elapsed() < Duration::from_secs(5) { caidas + 1 } else { 1 };
         if caidas >= 5 {
-            eprintln!("candado: se cae siempre, se deja de intentar");
+            eprintln!("lockles: se cae siempre, se deja de intentar");
             return ExitCode::FAILURE;
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -70,7 +70,7 @@ pub fn vigilar(argumentos: &[String]) -> ExitCode {
 /// Un cerrojo de archivo que también hereda la pantalla: dura mientras viva cualquiera de los dos.
 fn unico() -> Option<std::fs::File> {
     let carpeta = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into());
-    let ruta = std::path::Path::new(&carpeta).join("candado.lock");
+    let ruta = std::path::Path::new(&carpeta).join("lockles.lock");
     let archivo = std::fs::File::options().create(true).truncate(false).write(true).open(ruta).ok()?;
     // SAFETY: el descriptor es de `archivo`, que sigue abierto.
     unsafe {
@@ -86,7 +86,7 @@ fn unico() -> Option<std::fs::File> {
 pub fn preparar() -> ExitCode {
     let medidas = bloqueo::medidas();
     if medidas.is_empty() {
-        eprintln!("candado: no se encontraron monitores");
+        eprintln!("lockles: no se encontraron monitores");
         return ExitCode::FAILURE;
     }
     let (opciones, del_tema) = (opciones::Opciones::leer(), tema::fondos());

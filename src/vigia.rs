@@ -10,7 +10,7 @@ use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
 
 /// Se vigilan las carpetas y no los archivos, porque se escriben aparte y se renombran encima.
-const CARPETAS: [&str; 3] = [".config/hypr", ".cache/osd-theme", ".config/candado"];
+const CARPETAS: [&str; 3] = [".config/hypr", ".cache/osd-theme", ".config/lockles"];
 const ARCHIVOS: [&[u8]; 3] = [b"hyprlock-wallpapers.conf", b"hyprlock-colors.conf", b"opciones"];
 
 pub fn nuevo() -> Option<Generic<File>> {

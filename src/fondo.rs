@@ -51,7 +51,7 @@ impl Fondo {
 }
 
 fn carpeta() -> PathBuf {
-    tema::casa().join(".cache/candado")
+    tema::casa().join(".cache/lockles")
 }
 
 fn archivo(ruta: &Path, ancho: u32, alto: u32, a: Ajuste) -> Option<PathBuf> {
@@ -79,7 +79,7 @@ pub fn preparar(ruta: &Path, ancho: u32, alto: u32, ajuste: Ajuste) -> Result<Fo
     let destino = archivo(ruta, ancho, alto, ajuste).ok_or_else(|| format!("no se puede leer {}", ruta.display()))?;
     let fondo = acabar(&abrir(ruta, ancho, alto)?, ajuste);
     if let Err(e) = guardar(&destino, &fondo) {
-        eprintln!("candado: no se pudo guardar el fondo: {e}");
+        eprintln!("lockles: no se pudo guardar el fondo: {e}");
     }
     Ok(fondo)
 }

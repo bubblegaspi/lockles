@@ -341,30 +341,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "candado"
-version = "0.1.0"
-dependencies = [
- "calloop 0.14.5",
- "eframe",
- "egui",
- "egui_glow",
- "image",
- "khronos-egl",
- "libc",
- "rayon",
- "rfd",
- "rustix 1.1.7",
- "serde_json",
- "sha1_smol",
- "smithay-client-toolkit 0.21.1",
- "wayland-client",
- "wayland-egl",
- "wayland-protocols",
- "wayland-protocols-wlr",
- "zeroize",
-]
-
-[[package]]
 name = "cc"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1376,6 +1352,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
  "scopeguard",
+]
+
+[[package]]
+name = "lockles"
+version = "0.1.0"
+dependencies = [
+ "calloop 0.14.5",
+ "eframe",
+ "egui",
+ "egui_glow",
+ "image",
+ "khronos-egl",
+ "libc",
+ "rayon",
+ "rfd",
+ "rustix 1.1.7",
+ "serde_json",
+ "sha1_smol",
+ "smithay-client-toolkit 0.21.1",
+ "wayland-client",
+ "wayland-egl",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+ "zeroize",
 ]
 
 [[package]]

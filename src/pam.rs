@@ -73,7 +73,7 @@ extern "C" fn conversar(n: c_int, mensajes: *mut *const Mensaje, salida: *mut *m
 /// El servicio propio si está instalado; si no, uno que exista. Con uno que no exista, PAM
 /// usaría "other", que lo niega todo, y no habría forma de desbloquear.
 fn servicio() -> Option<&'static CStr> {
-    [c"candado", c"hyprlock", c"system-auth", c"login"]
+    [c"lockles", c"hyprlock", c"system-auth", c"login"]
         .into_iter()
         .find(|s| Path::new("/etc/pam.d").join(s.to_str().unwrap_or_default()).exists())
 }

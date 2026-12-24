@@ -1,4 +1,4 @@
-//! La misma pantalla, pero para iniciar una sesión en vez de abrir la que ya hay. La usa `umbral`.
+//! La misma pantalla, pero para iniciar una sesión en vez de abrir la que ya hay. La usa `loggles`.
 
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -25,6 +25,6 @@ pub struct Acceso {
     pub energia: fn(Energia),
     /// Ya se entró y la pantalla terminó de irse. Queda el fondo a la vista hasta que se cierre el compositor:
     /// sin una sesión detrás, desbloquear dejaría un escritorio vacío.
-    /// Sin esto se desbloquea, como candado: para verla desde una sesión abierta.
+    /// Sin esto se desbloquea, como lockles: para verla desde una sesión abierta.
     pub salir: Option<Box<dyn Fn()>>,
 }

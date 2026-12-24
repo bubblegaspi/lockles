@@ -1,4 +1,4 @@
-//! `~/.config/candado/opciones`: líneas `nombre = valor`. Lo que falte o no se entienda queda por defecto.
+//! `~/.config/lockles/opciones`: líneas `nombre = valor`. Lo que falte o no se entienda queda por defecto.
 
 use crate::piezas::{self, Pieza, Que, Zona};
 use crate::tema::{self, casa};
@@ -107,7 +107,7 @@ fn nombre_de<T: PartialEq>(lista: &[(T, &'static str)], valor: T) -> &'static st
 }
 
 fn archivo() -> PathBuf {
-    casa().join(".config/candado/opciones")
+    casa().join(".config/lockles/opciones")
 }
 
 impl Opciones {
@@ -192,7 +192,7 @@ impl Opciones {
     fn a_texto(&self) -> String {
         let si = |b: bool| if b { "si" } else { "no" };
         let mut t = format!(
-            "# Opciones de candado. Se cambian aquí o con: candado opciones\n\n\
+            "# Opciones de lockles. Se cambian aquí o con: lockles opciones\n\n\
              # nunca, al-escribir, siempre\ndesenfocar = {}\n\
              # 0 a 100\ndesenfoque = {}\n\
              # 20 a 100\nbrillo = {}\n\
