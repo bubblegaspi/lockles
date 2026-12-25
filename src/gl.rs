@@ -82,7 +82,7 @@ impl Gl {
         let config = egl
             .choose_first_config(pantalla, &atributos)
             .map_err(|e| error("eglChooseConfig", e))?
-            .ok_or("no hay una configuración de EGL que sirva")?;
+            .ok_or_else(|| crate::idioma::t("no hay una configuración de EGL que sirva", "no usable EGL configuration"))?;
         let contexto = egl
             .create_context(pantalla, config, None, &[egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE])
             .map_err(|e| error("eglCreateContext", e))?;
@@ -92,7 +92,7 @@ impl Gl {
     /// Una textura que pintó otro proceso, sin copiarla.
     pub fn importar(&self, gl: &glow::Context, archivo: &OwnedFd, t: Importar) -> Result<glow::Texture, String> {
         type Asociar = extern "system" fn(u32, *mut c_void);
-        let asociar = self.egl.get_proc_address("glEGLImageTargetTexture2DOES").ok_or("falta GL_OES_EGL_image")?;
+        let asociar = self.egl.get_proc_address("glEGLImageTargetTexture2DOES").ok_or("GL_OES_EGL_image?")?;
         // SAFETY: es la función de la extensión, con su firma.
         let asociar = unsafe { std::mem::transmute::<extern "system" fn(), Asociar>(asociar) };
         // EGL_LINUX_DMA_BUF_EXT y sus atributos, para un solo plano.

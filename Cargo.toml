@@ -27,6 +27,7 @@ smithay-client-toolkit = { version = "0.21", features = ["system"] }
 wayland-client = "0.31"
 wayland-egl = "0.32"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 zeroize = { version = "1", features = ["std"] }
 
 [lib]
@@ -41,5 +42,3 @@ opt-level = 1
 [profile.dev.package."*"]
 opt-level = 3
 
-[dev-dependencies]
-wayland-protocols-wlr = { version = "0.3", features = ["client"] }

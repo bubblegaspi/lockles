@@ -1,11 +1,12 @@
-//! `lockles opciones`: los ajustes, junto a una vista previa que dibuja el mismo código que la pantalla real.
+//! `lockles settings`: los ajustes, junto a una vista previa que dibuja el mismo código que la pantalla real.
 
 use crate::fondo::{self, Ajuste, Fondo};
 use crate::interfaz::{self, Accion, Estado, Fase, Texturas, Vista};
 use crate::musica::Cancion;
 use crate::letras::{self, Letras};
-use crate::opciones::{ANCHOS, Desenfocar, Forma, FormatoFecha, MARGENES, Opciones};
-use crate::piezas::{self, Que, TAMANOS, TONOS, Zona};
+use crate::idioma::t;
+use crate::opciones::{ANCHOS, APAGADOS, Desenfocar, Forma, FormatoFecha, GRACIAS, MARGENES, Opciones, REPOSOS};
+use crate::piezas::{self, OPACIDADES, Que, TAMANOS, TONOS, Tono, Zona};
 use crate::{bloqueo, tema};
 use eframe::egui::{
     self, Align, Button, Color32, ColorImage, CornerRadius, Frame, Layout, Margin, Rect, RichText, ScrollArea, Slider, Stroke, TextureHandle,
@@ -17,6 +18,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
 const ALTO_PREVIA: u32 = 1080;
+const SEGUIDO: std::time::Duration = std::time::Duration::from_millis(700);
 
 struct Pedido {
     ruta: PathBuf,
@@ -24,10 +26,31 @@ struct Pedido {
     ajuste: Ajuste,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Parte {
-    Fondo,
+    Diseno,
     Elementos,
+    Fondo,
+    Texto,
+    Clave,
+    Uso,
+}
+
+impl Parte {
+    fn todas() -> [(Self, &'static str, &'static str); 6] {
+        [
+            (Self::Diseno, "\u{f056e}", t("Diseño", "Layout")),
+            (Self::Elementos, "\u{f0328}", t("Elementos", "Elements")),
+            (Self::Fondo, "\u{f02e9}", t("Fondo", "Wallpaper")),
+            (Self::Texto, "\u{f027f}", t("Texto", "Text")),
+            (Self::Clave, "\u{f033e}", t("Contraseña", "Password")),
+            (Self::Uso, "\u{f0493}", t("Comportamiento", "Behaviour")),
+        ]
+    }
+
+    fn nombre(self) -> &'static str {
+        Self::todas().into_iter().find(|p| p.0 == self).map_or("", |p| p.2)
+    }
 }
 
 enum NovedadLetras {
@@ -52,6 +75,11 @@ struct Ventana {
     elegidas: (Sender<(String, PathBuf)>, Receiver<(String, PathBuf)>),
     parte: Parte,
     elegido: Que,
+    /// Si se ven sus ajustes en la lista.
+    abierto: bool,
+    /// Lo que había antes de cada cambio, y cuándo fue: lo que se mueve seguido cuenta como un solo cambio.
+    anteriores: Vec<(Opciones, Instant)>,
+    deshaciendo: bool,
     /// El elemento que se está arrastrando. Se guarda al soltarlo.
     arrastre: Option<Que>,
     /// Las instaladas llegan solas, y los nombres de las que se están usando.
@@ -64,14 +92,14 @@ struct Ventana {
 pub fn abrir() -> ExitCode {
     let monitores = bloqueo::medidas();
     if monitores.is_empty() {
-        eprintln!("lockles: no se encontraron monitores");
+        eprintln!("lockles: {}", t("no se encontraron monitores", "no monitors found"));
         return ExitCode::FAILURE;
     }
     let marco = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("lockles: opciones")
+            .with_title(t("lockles: opciones", "lockles: settings"))
             .with_app_id("lockles")
-            .with_inner_size([1180.0, 660.0])
+            .with_inner_size([1280.0, 760.0])
             .with_min_inner_size([860.0, 520.0]),
         ..Default::default()
     };
@@ -146,9 +174,11 @@ impl Ventana {
                 colores,
                 opciones: opciones.clone(),
                 acceso: None,
-                clima: tema::clima().or(Some(tema::Clima { icono: "\u{f0599}".into(), texto: "21° Despejado".into() })),
-                avisos: 3,
-                cancion: Some(Cancion { titulo: "Título de la canción".into(), artista: "Artista".into(), suena: true, ..Default::default() }),
+                clima: tema::clima().or(Some(tema::Clima { icono: "\u{f0599}".into(), texto: t("21° Despejado", "21° Clear").into() })),
+                avisos: tema::Avisos { total: 3, de: vec![("Discord".into(), 2), (t("Correo", "Mail").into(), 1)] },
+                intentos: (2, "18:40".into()),
+                gracia: false,
+                cancion: Some(Cancion { titulo: t("Título de la canción", "Song title").into(), artista: t("Artista", "Artist").into(), suena: true, ..Default::default() }),
             },
             opciones,
             vista: Vista::nueva(),
@@ -160,6 +190,9 @@ impl Ventana {
             elegidas: channel(),
             parte: Parte::Elementos,
             elegido: Que::Reloj,
+            abierto: false,
+            anteriores: Vec::new(),
+            deshaciendo: false,
             arrastre: None,
             familias: Vec::new(),
             letras: Default::default(),
@@ -180,8 +213,17 @@ impl Ventana {
             self.estado.opciones = self.opciones.clone();
         }
         if self.opciones != self.guardadas && self.arrastre.is_none() {
-            self.error = self.opciones.guardar().err().map(|e| format!("No se pudo guardar: {e}"));
-            self.guardadas = self.opciones.clone();
+            self.error = self.opciones.guardar().err().map(|e| format!("{}: {e}", t("No se pudo guardar", "Could not save")));
+            let antes = std::mem::replace(&mut self.guardadas, self.opciones.clone());
+            let ahora = Instant::now();
+            match self.anteriores.last_mut() {
+                _ if std::mem::take(&mut self.deshaciendo) => {}
+                Some((_, cuando)) if ahora - *cuando < SEGUIDO => *cuando = ahora,
+                _ => self.anteriores.push((antes, ahora)),
+            }
+            if self.anteriores.len() > 200 {
+                self.anteriores.remove(0);
+            }
         }
         let nombres = [self.opciones.letra_reloj.clone(), self.opciones.letra.clone()];
         if nombres != self.letras {
@@ -222,168 +264,301 @@ impl Ventana {
                     self.imagenes = Some(nuevas);
                     self.error = None;
                 }
-                Err(e) => self.error = Some(format!("No se pudo abrir el fondo: {e}")),
+                Err(e) => self.error = Some(format!("{}: {e}", t("No se pudo abrir el fondo", "Could not open the wallpaper"))),
             }
+        }
+    }
+
+    fn navegar(&mut self, ui: &mut Ui, estrecha: bool) {
+        for (parte, icono, nombre) in Parte::todas() {
+            let r = renglon(ui, 38.0, self.parte == parte, |ui| {
+                ui.label(RichText::new(icono).size(18.0));
+                if !estrecha {
+                    ui.add_space(4.0);
+                    ui.label(nombre);
+                }
+            });
+            let r = if estrecha { r.on_hover_text(nombre) } else { r };
+            if r.clicked() {
+                self.parte = parte;
+                self.escribir(parte == Parte::Clave);
+            }
+        }
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            let hay = self.opciones != Opciones::default();
+            let texto = |icono: &str, que: &str| if estrecha { icono.to_owned() } else { format!("{icono}  {que}") };
+            let (todo, atras) = (t("Restablecer todo", "Reset everything"), t("Deshacer", "Undo"));
+            if ui.add_enabled(hay, Button::new(texto("\u{f099b}", todo)).frame(false)).on_hover_text(todo).clicked() {
+                self.opciones = Opciones::default();
+            }
+            let boton = Button::new(texto("\u{f054c}", atras)).frame(false);
+            if ui.add_enabled(!self.anteriores.is_empty(), boton).on_hover_text("Ctrl+Z").clicked() {
+                self.deshacer();
+            }
+        });
+    }
+
+    fn deshacer(&mut self) {
+        if let Some((antes, _)) = self.anteriores.pop() {
+            self.opciones = antes;
+            self.deshaciendo = true;
         }
     }
 
     fn controles(&mut self, ui: &mut Ui) {
-        segmentos(ui, &mut self.parte, &[(Parte::Elementos, "Elementos"), (Parte::Fondo, "Fondo")]);
-        ui.add_space(10.0);
+        ui.label(RichText::new(self.parte.nombre()).size(22.0).family(egui::FontFamily::Name(interfaz::FUERTE.into())));
+        ui.add_space(6.0);
         match self.parte {
-            Parte::Fondo => self.del_fondo(ui),
+            Parte::Diseno => self.de_disenos(ui),
             Parte::Elementos => self.de_elementos(ui),
+            Parte::Fondo => self.del_fondo(ui),
+            Parte::Texto => self.del_texto(ui),
+            Parte::Clave => tarjeta(ui, |ui| del_campo(ui, &mut self.opciones)),
+            Parte::Uso => self.del_uso(ui),
+        }
+    }
+
+    /// Los diseños ya hechos, cada uno con un dibujo de dónde pone las cosas.
+    fn de_disenos(&mut self, ui: &mut Ui) {
+        nota(ui, t("Un punto de partida: luego puedes mover y cambiar lo que quieras.", "A starting point: you can move and change anything afterwards."));
+        ui.add_space(4.0);
+        let ancho = (ui.available_width() - 10.0) / 2.0;
+        let medida = vec2(ancho, (ancho * 9.0 / 16.0).round());
+        let colores = self.estado.colores;
+        let imagen = self.imagenes.as_ref().map(|i| (i[0].id(), i[0].resolution_vec2()));
+        let mut elegido = false;
+        egui::Grid::new("disenos").spacing(vec2(10.0, 12.0)).show(ui, |ui| {
+            for (i, (nombre, lista, apilado)) in piezas::disenos().into_iter().enumerate() {
+                let o = &mut self.opciones;
+                // El diseño decide dónde va todo y qué se ve; los colores son de cada uno.
+                let clave = |p: &piezas::Pieza| (!matches!(p.que, Que::Intentos | Que::Energia)).then_some((p.que, p.visible, p.zona, p.junto));
+                let puesto = o.apilado == apilado && o.piezas.iter().filter_map(clave).eq(lista.iter().filter_map(clave));
+                ui.vertical(|ui| {
+                    let (caja, r) = ui.allocate_exact_size(medida, egui::Sense::click());
+                    miniatura(ui, caja, &lista, apilado, &colores, imagen);
+                    let borde = if puesto { colores.acento } else { colores.texto.gamma_multiply(if r.hovered() { 0.4 } else { 0.12 }) };
+                    ui.painter().rect_stroke(caja, 9.0, Stroke::new(if puesto { 2.0 } else { 1.0 }, borde), egui::StrokeKind::Inside);
+                    ui.label(if puesto { RichText::new(nombre).color(colores.texto) } else { RichText::new(nombre).weak() });
+                    if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        let antes = std::mem::replace(&mut o.piezas, lista);
+                        o.apilado = apilado;
+                        for a in antes {
+                            let p = o.pieza_mut(a.que);
+                            (p.tono, p.opacidad, p.en_todos) = (a.tono, a.opacidad, a.en_todos);
+                            if matches!(a.que, Que::Intentos | Que::Energia) {
+                                *p = a;
+                            }
+                        }
+                        elegido = true;
+                    }
+                });
+                if i % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+        });
+        if elegido {
+            self.escribir(false);
         }
     }
 
     fn de_elementos(&mut self, ui: &mut Ui) {
-        titulo(ui, "Diseño");
-        ui.horizontal_wrapped(|ui| {
-            for (nombre, lista, apilado) in piezas::disenos() {
-                let o = &mut self.opciones;
-                // El diseño decide dónde va todo y qué se ve; los colores son de cada uno.
-                let puesto = o.apilado == apilado && o.piezas.iter().map(|p| (p.que, p.visible, p.zona, p.junto)).eq(lista.iter().map(|p| (p.que, p.visible, p.zona, p.junto)));
-                if ui.selectable_label(puesto, nombre).clicked() {
-                    let tonos: Vec<_> = o.piezas.iter().map(|p| (p.que, p.tono, p.en_todos)).collect();
-                    (o.piezas, o.apilado) = (lista, apilado);
-                    for (que, tono, en_todos) in tonos {
-                        let p = o.pieza_mut(que);
-                        (p.tono, p.en_todos) = (tono, en_todos);
+        nota(ui, t("Arrástralos en la vista previa, o ábrelos aquí para cambiarlos.", "Drag them on the preview, or open them here to change them."));
+        for (que, _) in piezas::TODAS {
+            let abierto = self.elegido == que && self.abierto;
+            tarjeta(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // Sin el campo de contraseña no se sabría qué se está escribiendo.
+                    let fija = que == Que::Clave;
+                    let mut siempre = true;
+                    let marca = if fija { &mut siempre } else { &mut self.opciones.pieza_mut(que).visible };
+                    ui.add_enabled_ui(!fija, |ui| interruptor(ui, marca));
+                    let r = renglon(ui, 26.0, false, |ui| {
+                        ui.label(que.nombre());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(if abierto { "\u{f0140}" } else { "\u{f0142}" }).weak());
+                        });
+                    });
+                    if r.clicked() {
+                        (self.elegido, self.abierto) = (que, !abierto);
+                        self.escribir(fija && !abierto);
                     }
-                }
-            }
-        });
-
-        titulo(ui, "Elementos");
-        ui.label(RichText::new("Arrástralos en la vista previa para moverlos").weak());
-        let mut elegido = self.elegido;
-        for (que, _, nombre) in piezas::TODAS {
-            ui.horizontal(|ui| {
-                // Sin el campo de contraseña no se sabría qué se está escribiendo.
-                let fija = que == Que::Clave;
-                let mut siempre = true;
-                let marca = if fija { &mut siempre } else { &mut self.opciones.pieza_mut(que).visible };
-                ui.add_enabled(!fija, egui::Checkbox::without_text(marca));
-                let fila = vec2(ui.available_width(), 24.0);
-                if ui.add_sized(fila, Button::selectable(elegido == que, nombre).right_text("")).clicked() {
-                    elegido = que;
+                });
+                if abierto {
+                    ui.add_space(2.0);
+                    self.del_elegido(ui);
                 }
             });
         }
-        if elegido != self.elegido {
-            self.elegido = elegido;
-            self.escribir(elegido == Que::Clave);
-        }
-        self.del_elegido(ui);
-
-        titulo(ui, "Todos los elementos");
-        deslizador(ui, "Margen", &mut self.opciones.margen, MARGENES, " px");
-        let familias = std::mem::take(&mut self.familias);
-        tipografia(ui, "Letra", &mut self.opciones.letra, &familias);
-        tipografia(ui, "De la hora", &mut self.opciones.letra_reloj, &familias);
-        self.familias = familias;
     }
 
     /// Los ajustes de un solo elemento.
     fn del_elegido(&mut self, ui: &mut Ui) {
         let que = self.elegido;
-        titulo(ui, piezas::TODAS.iter().find(|p| p.0 == que).map_or("", |p| p.2));
         let o = &mut self.opciones;
         match que {
             Que::Reloj => {
-                ui.checkbox(&mut o.doce_horas, "De 12 horas");
-                ui.checkbox(&mut o.segundos, "Con segundos");
-                ui.checkbox(&mut o.apilado, "Horas y minutos en dos líneas");
+                marcar(ui, t("De 12 horas", "12-hour clock"), &mut o.doce_horas);
+                marcar(ui, t("Con segundos", "Show seconds"), &mut o.segundos);
+                marcar(ui, t("Horas y minutos en dos líneas", "Hours and minutes on two lines"), &mut o.apilado);
             }
             Que::Fecha => segmentos(
                 ui,
                 &mut o.fecha,
-                &[(FormatoFecha::Larga, "Completa"), (FormatoFecha::Corta, "Corta"), (FormatoFecha::Numeros, "Números")],
+                &[
+                    (FormatoFecha::Larga, t("Completa", "Long")),
+                    (FormatoFecha::Corta, t("Corta", "Short")),
+                    (FormatoFecha::Numeros, t("Números", "Numbers")),
+                    (FormatoFecha::Iso, "ISO"),
+                ],
             ),
-            Que::Saludo => {
-                ui.add(egui::TextEdit::singleline(&mut o.nombre).hint_text(interfaz::usuario()).char_limit(60));
-            }
+            Que::Saludo => escribir(ui, t("Tu nombre", "Your name"), &mut o.nombre, &interfaz::usuario(), 60),
             Que::Frase => {
-                ui.add(egui::TextEdit::multiline(&mut o.frase).hint_text("Lo que quieras").desired_rows(2).char_limit(300));
+                let hueco = t("Lo que quieras", "Anything you like");
+                ui.add(egui::TextEdit::multiline(&mut o.frase).hint_text(hueco).desired_rows(2).desired_width(f32::INFINITY).char_limit(300));
             }
             Que::Musica => {
-                ui.checkbox(&mut o.caratula, "Carátula");
-                ui.checkbox(&mut o.controles, "Controles");
+                marcar(ui, t("Carátula", "Cover art"), &mut o.caratula);
+                marcar(ui, t("Controles", "Controls"), &mut o.controles);
             }
-            Que::Clave => {
-                segmentos(ui, &mut o.campo, &[(Forma::Capsula, "Redondo"), (Forma::Recta, "Recto"), (Forma::Linea, "Solo línea")]);
-                deslizador(ui, "Ancho", &mut o.campo_ancho, ANCHOS, " px");
-                ui.checkbox(&mut o.candado, "Dibujo del candado");
-                ui.checkbox(&mut o.campo_siempre, "Siempre a la vista");
+            Que::Avisos => {
+                marcar(ui, t("Decir de qué programas son", "Say which apps they come from"), &mut o.avisos_de);
+                nota(ui, t("Nunca se enseña lo que dicen.", "What they say is never shown."));
             }
-            Que::Clima | Que::Avisos | Que::Pista | Que::Usuario | Que::Sesion | Que::Energia => {}
+            Que::Intentos => nota(
+                ui,
+                t("Cuántas contraseñas se rechazaron desde que se bloqueó, y a qué hora.", "How many passwords were rejected since it was locked, and when."),
+            ),
+            Que::Energia => nota(ui, t("Funcionan sin la contraseña: cualquiera podría apagar.", "They work without the password: anyone could power it off.")),
+            Que::Clave => del_campo(ui, o),
+            Que::Clima | Que::Pista | Que::Usuario | Que::Sesion => {}
         }
         let encabeza = {
             let p = *o.pieza(que);
             o.piezas.iter().filter(|x| x.zona == p.zona && x.visible).position(|x| x.que == que).is_none_or(|i| i == 0)
         };
+        let zona = o.pieza(que).zona;
+        fila(ui, t("Lugar", "Position"), |ui| {
+            if let Some(nueva) = elegir_zona(ui, zona) {
+                piezas::mover(&mut o.piezas, que, nueva, usize::MAX);
+            }
+        });
         let p = o.pieza_mut(que);
-        deslizador(ui, "Tamaño", &mut p.tamano, TAMANOS, " %");
-        segmentos(ui, &mut p.tono, &TONOS.map(|t| (t.0, t.2)));
+        deslizador(ui, t("Tamaño", "Size"), &mut p.tamano, TAMANOS, " %");
+        deslizador(ui, t("Opacidad", "Opacity"), &mut p.opacidad, OPACIDADES, " %");
+        let colores = self.estado.colores;
+        fila(ui, "Color", |ui| elegir_tono(ui, &mut p.tono, &colores));
         if que != Que::Clave {
-            segmentos(ui, &mut p.en_todos, &[(true, "En todos los monitores"), (false, "En el activo")]);
+            if self.monitores.len() > 1 {
+                segmentos(ui, &mut p.en_todos, &[(true, t("En todos los monitores", "On every monitor")), (false, t("En el activo", "Active one"))]);
+            }
             if !encabeza {
-                ui.checkbox(&mut p.junto, "En la misma línea que el anterior");
+                marcar(ui, t("En la misma línea que el anterior", "On the same line as the previous one"), &mut p.junto);
             }
         }
     }
 
-    fn del_fondo(&mut self, ui: &mut Ui) {
+    fn del_texto(&mut self, ui: &mut Ui) {
+        let familias = std::mem::take(&mut self.familias);
         let o = &mut self.opciones;
-        titulo(ui, "Imagen o vídeo");
-        if self.monitores.len() > 1 {
-            let lista: Vec<(usize, &str)> = self.monitores.iter().enumerate().map(|(i, m)| (i, m.0.as_str())).collect();
-            segmentos(ui, &mut self.monitor, &lista);
-            ui.add_space(4.0);
-        }
-        let monitor = self.monitores[self.monitor].0.clone();
-        let mut propio = o.fondos.contains_key(&monitor);
-        let antes = propio;
-        segmentos(ui, &mut propio, &[(false, "El del tema"), (true, "Otro")]);
-        if antes && !propio {
-            o.fondos.remove(&monitor);
-        }
-        let actual = o.fondo(&self.del_tema, &monitor);
-        let elegir = !antes && propio;
-        ui.horizontal(|ui| {
-            let cambiar = antes && ui.button("Cambiar…").clicked();
-            if elegir || cambiar {
-                elegir_imagen(ui.ctx().clone(), self.elegidas.0.clone(), monitor.clone(), actual.as_deref());
-            }
-            if let Some(n) = actual.as_ref().and_then(|r| r.file_name()) {
-                ui.add(egui::Label::new(RichText::new(n.to_string_lossy()).weak()).truncate());
-            }
+        tarjeta(ui, |ui| {
+            tipografia(ui, t("Letra", "Font"), &mut o.letra, &familias);
+            tipografia(ui, t("De la hora", "Clock font"), &mut o.letra_reloj, &familias);
         });
+        tarjeta(ui, |ui| {
+            deslizador(ui, t("Sombra", "Shadow"), &mut o.sombras, 0..=100, " %");
+            nota(ui, t("Ayuda a leer sobre fondos claros o con mucho detalle.", "Helps reading over bright or busy wallpapers."));
+        });
+        tarjeta(ui, |ui| deslizador(ui, t("Margen a los bordes", "Edge margin"), &mut o.margen, MARGENES, " px"));
+        self.familias = familias;
+    }
 
-        ui.checkbox(&mut o.animado, "Animado, si es un vídeo");
+    fn del_uso(&mut self, ui: &mut Ui) {
+        let o = &mut self.opciones;
+        tarjeta(ui, |ui| {
+            hasta(ui, t("Segundos de gracia", "Grace seconds"), &mut o.gracia, GRACIAS, " s");
+            nota(
+                ui,
+                t(
+                    "Si se bloquea sola, durante ese rato vuelve con solo mover el ratón. Para eso hypridle tiene que usar «lockles idle».",
+                    "When it locks by itself, moving the mouse during that time is enough to come back. For that, hypridle has to run “lockles idle”.",
+                ),
+            );
+        });
+        tarjeta(ui, |ui| {
+            hasta(ui, t("Apagar los monitores", "Turn the monitors off"), &mut o.apagar, APAGADOS, " min");
+            nota(ui, t("Tras ese rato bloqueada sin tocar nada.", "After being locked that long with nothing touched."));
+        });
+        tarjeta(ui, |ui| {
+            deslizador(ui, t("Esconder el campo", "Hide the field after"), &mut o.reposo, REPOSOS, " s");
+            nota(ui, t("Tras ese rato sin escribir, vuelve al reposo.", "With nothing typed for that long, it goes back to rest."));
+        });
+    }
 
-        ui.add_space(8.0);
-        ui.label("Desenfocar");
-        segmentos(
-            ui,
-            &mut o.desenfocar,
-            &[(Desenfocar::Nunca, "Nunca"), (Desenfocar::AlEscribir, "Al escribir"), (Desenfocar::Siempre, "Siempre")],
-        );
-        ui.add_enabled_ui(o.desenfocar != Desenfocar::Nunca, |ui| deslizador(ui, "Intensidad", &mut o.desenfoque, 0..=100, " %"));
-        deslizador(ui, "Brillo", &mut o.brillo, 20..=100, " %");
+    fn del_fondo(&mut self, ui: &mut Ui) {
+        let monitor = self.nombre();
+        let varios = self.monitores.len() > 1;
+        let o = &mut self.opciones;
+        tarjeta(ui, |ui| {
+            if varios {
+                nota(ui, &format!("{} {monitor}", t("Imagen o vídeo de", "Image or video for")));
+            }
+            let mut propio = o.fondos.contains_key(&monitor);
+            let antes = propio;
+            segmentos(ui, &mut propio, &[(false, t("El del escritorio", "The desktop's")), (true, t("Otro", "Another"))]);
+            if antes && !propio {
+                o.fondos.remove(&monitor);
+            }
+            let actual = o.fondo(&self.del_tema, &monitor);
+            let elegir = !antes && propio;
+            ui.horizontal(|ui| {
+                let cambiar = antes && ui.button(format!("\u{f0770}  {}", t("Cambiar…", "Change…"))).clicked();
+                if elegir || cambiar {
+                    elegir_imagen(ui.ctx().clone(), self.elegidas.0.clone(), monitor.clone(), actual.as_deref());
+                }
+                if let Some(n) = actual.as_ref().and_then(|r| r.file_name()) {
+                    ui.add(egui::Label::new(RichText::new(n.to_string_lossy()).weak()).truncate());
+                }
+            });
+            if varios && antes && ui.button(t("Usar este en todos los monitores", "Use this one on every monitor")).clicked()
+                && let Some(ruta) = o.fondos.get(&monitor).cloned()
+            {
+                o.fondos.extend(self.monitores.iter().map(|m| (m.0.clone(), ruta.clone())));
+            }
+            marcar(ui, t("Animado, si es un vídeo", "Play it, if it is a video"), &mut o.animado);
+        });
+        tarjeta(ui, |ui| {
+            ui.label(t("Desenfocar", "Blur"));
+            segmentos(
+                ui,
+                &mut o.desenfocar,
+                &[
+                    (Desenfocar::Nunca, t("Nunca", "Never")),
+                    (Desenfocar::AlEscribir, t("Al escribir", "While typing")),
+                    (Desenfocar::Siempre, t("Siempre", "Always")),
+                ],
+            );
+            let si = o.desenfocar != Desenfocar::Nunca;
+            ui.add_enabled_ui(si, |ui| deslizador(ui, t("Intensidad", "Strength"), &mut o.desenfoque, 0..=100, " %"));
+            deslizador(ui, t("Brillo", "Brightness"), &mut o.brillo, 20..=100, " %");
+        });
     }
 
     fn previa(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let mut escribiendo = self.estado.despierto;
-            segmentos(ui, &mut escribiendo, &[(false, "En reposo"), (true, "Al escribir")]);
+            segmentos_de(ui, 0.0, &mut escribiendo, &[(false, t("En reposo", "At rest")), (true, t("Al escribir", "While typing"))]);
             self.escribir(escribiendo);
+            if self.monitores.len() > 1 {
+                let lista: Vec<(usize, &str)> = self.monitores.iter().enumerate().map(|(i, m)| (i, m.0.as_str())).collect();
+                segmentos_de(ui, 0.0, &mut self.monitor, &lista);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Probar 10 segundos").on_hover_text("Bloquea la pantalla de verdad y se abre sola").clicked() {
+                if ui.button(format!("\u{f0208}  {}", t("Probar 10 s", "Try it for 10 s"))).on_hover_text(t("Bloquea la pantalla de verdad y se abre sola", "Really locks the screen, and unlocks by itself")).clicked() {
                     std::thread::spawn(|| {
                         crate::preparar();
                         if let Ok(programa) = std::env::current_exe() {
-                            let _ = std::process::Command::new(programa).args(["probar", "10"]).status();
+                            let _ = std::process::Command::new(programa).args(["test", "10"]).status();
                         }
                     });
                 }
@@ -393,7 +568,9 @@ impl Ventana {
         let (ancho, alto) = self.monitores[self.monitor].1;
         let libre = ui.available_rect_before_wrap();
         let escala = (libre.width() / ancho as f32).min((libre.height() - 30.0) / alto as f32).max(0.05);
-        let marco = Rect::from_min_size(libre.min, vec2(ancho as f32, alto as f32) * escala);
+        // Centrada, también en un monitor vertical.
+        let medida = vec2(ancho as f32, alto as f32) * escala;
+        let marco = Rect::from_min_size(libre.min + vec2((libre.width() - medida.x) / 2.0, 0.0), medida);
         let mut dentro = ui.new_child(UiBuilder::new().max_rect(marco).id_salt("previa"));
         dentro.set_clip_rect(marco);
         let r = self.vista.pintar(&mut dentro, &self.estado, true, &self.texturas);
@@ -409,13 +586,13 @@ impl Ventana {
         ui.add_space(6.0);
         match &self.error {
             Some(e) => ui.colored_label(self.estado.colores.error, e),
-            None => ui.label(RichText::new("Los cambios se guardan solos").weak()),
+            None => ui.label(RichText::new(t("Los cambios se guardan solos", "Changes are saved automatically")).weak()),
         };
     }
 
     /// Encima de la vista previa: elegir un elemento y arrastrarlo a otra zona.
     fn mover(&mut self, ui: &mut Ui, marco: Rect) {
-        let k = marco.height() / 1080.0;
+        let k = interfaz::escala(marco.size());
         let acento = self.estado.colores.acento;
         let p = ui.painter().with_clip_rect(marco);
         let cajas = self.vista.cajas().to_vec();
@@ -423,7 +600,7 @@ impl Ventana {
             let zona = caja.expand(12.0 * k).intersect(marco);
             let r = ui.interact(zona, ui.scope_id().with(("elemento", *que)), egui::Sense::click_and_drag());
             if r.clicked() || r.drag_started() {
-                self.elegido = *que;
+                (self.elegido, self.abierto) = (*que, true);
                 self.parte = Parte::Elementos;
             }
             if r.drag_started() {
@@ -474,18 +651,23 @@ impl Ventana {
 
 impl eframe::App for Ventana {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        if !ui.ctx().egui_wants_keyboard_input() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
+            self.deshacer();
+        }
         self.al_dia(&ui.ctx().clone());
         let c = self.estado.colores;
-        let borde = Frame::new().fill(c.panel).inner_margin(Margin::same(20));
-        egui::Panel::left("controles").exact_size(340.0).resizable(false).show_separator_line(false).frame(borde).show(ui, |ui| {
-            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                if ui.add_enabled(self.opciones != Opciones::default(), Button::new("Restablecer todo")).clicked() {
-                    self.opciones = Opciones::default();
-                }
-                ui.add_space(8.0);
-                ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.controles(ui));
-                });
+        let ancho = ui.max_rect().width();
+        let estrecha = ancho < 1080.0;
+        let lado = Frame::new().fill(ui.visuals().window_fill).inner_margin(Margin::symmetric(10, 18));
+        egui::Panel::left("partes").exact_size(if estrecha { 62.0 } else { 196.0 }).resizable(false).show_separator_line(false).frame(lado).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            self.navegar(ui, estrecha);
+        });
+        let medio = Frame::new().fill(c.panel).inner_margin(Margin { left: 20, right: 8, top: 18, bottom: 0 });
+        egui::Panel::left("controles").exact_size((ancho * 0.31).clamp(330.0, 420.0)).resizable(false).show_separator_line(false).frame(medio).show(ui, |ui| {
+            // Cada parte recuerda por dónde iba.
+            ScrollArea::vertical().id_salt(self.parte).auto_shrink(false).show(ui, |ui| {
+                Frame::new().inner_margin(Margin { right: 12, bottom: 18, ..Default::default() }).show(ui, |ui| self.controles(ui));
             });
         });
         let fondo = Frame::new().fill(ui.visuals().window_fill).inner_margin(Margin::same(20));
@@ -497,12 +679,69 @@ impl eframe::App for Ventana {
     }
 }
 
+/// El campo de contraseña.
+fn del_campo(ui: &mut Ui, o: &mut Opciones) {
+    segmentos(
+        ui,
+        &mut o.campo,
+        &[(Forma::Capsula, t("Redondo", "Round")), (Forma::Recta, t("Recto", "Square")), (Forma::Linea, t("Solo línea", "Line"))],
+    );
+    deslizador(ui, t("Ancho", "Width"), &mut o.campo_ancho, ANCHOS, " px");
+    escribir(ui, t("Texto", "Text"), &mut o.texto_campo, Que::Clave.nombre(), 40);
+    marcar(ui, t("Dibujo del candado", "Padlock"), &mut o.candado);
+    marcar(ui, t("Siempre a la vista", "Always visible"), &mut o.campo_siempre);
+}
+
+/// Dónde pone las cosas un diseño, en pequeño.
+fn miniatura(ui: &Ui, caja: Rect, lista: &[piezas::Pieza], apilado: bool, c: &tema::Colores, imagen: Option<(egui::TextureId, Vec2)>) {
+    let p = ui.painter().with_clip_rect(caja);
+    p.rect_filled(caja, 9.0, c.panel);
+    if let Some((id, medida)) = imagen {
+        // La parte del centro que tenga la forma de la caja.
+        let cabe = caja.size() / medida;
+        let uv = Rect::from_center_size(egui::pos2(0.5, 0.5), cabe / cabe.max_elem());
+        egui::Image::new((id, caja.size())).uv(uv).corner_radius(9).tint(Color32::from_gray(120)).paint_at(ui, caja);
+    }
+    let k = caja.height() / 1080.0;
+    for zona in Zona::todas() {
+        let mut filas: Vec<Vec<egui::Vec2>> = Vec::new();
+        for pieza in lista.iter().filter(|p| p.visible && p.zona == zona) {
+            let medida = match pieza.que {
+                Que::Reloj if apilado => vec2(230.0, 300.0),
+                Que::Reloj => vec2(400.0, 130.0),
+                Que::Clave => vec2(420.0, 70.0),
+                Que::Musica => vec2(460.0, 90.0),
+                Que::Pista => vec2(360.0, 30.0),
+                _ => vec2(280.0, 40.0),
+            } * (pieza.tamano as f32 / 100.0)
+                * k;
+            match filas.last_mut() {
+                Some(f) if pieza.junto => f.push(medida),
+                _ => filas.push(vec![medida]),
+            }
+        }
+        let (hueco, margen) = (36.0 * k, 70.0 * k);
+        let altos: Vec<f32> = filas.iter().map(|f| f.iter().map(|m| m.y).fold(0.0, f32::max)).collect();
+        let total = altos.iter().sum::<f32>() + hueco * altos.len().saturating_sub(1) as f32;
+        let mut y = [caja.top() + margen, caja.center().y - total / 2.0, caja.bottom() - margen - total][zona.fila as usize];
+        for (f, alto) in filas.iter().zip(altos) {
+            let ancho = f.iter().map(|m| m.x).sum::<f32>() + hueco * (f.len() - 1) as f32;
+            let mut x = [caja.left() + margen, caja.center().x - ancho / 2.0, caja.right() - margen - ancho][zona.columna as usize];
+            for m in f {
+                p.rect_filled(Rect::from_min_size(egui::pos2(x, y), *m), (m.y / 2.0).min(4.0), Color32::from_white_alpha(215));
+                x += m.x + hueco;
+            }
+            y += alto + hueco;
+        }
+    }
+}
+
 fn elegir_imagen(ctx: egui::Context, enviar: Sender<(String, PathBuf)>, monitor: String, actual: Option<&Path>) {
     let carpeta = actual.and_then(Path::parent).map(Path::to_path_buf).unwrap_or_else(tema::casa);
     std::thread::spawn(move || {
         let elegida = rfd::FileDialog::new()
-            .set_title(format!("Fondo de bloqueo para {monitor}"))
-            .add_filter("Imágenes y vídeos", &["jpg", "jpeg", "png", "webp", "mp4", "mkv", "webm", "mov", "avi", "m4v", "gif"])
+            .set_title(format!("{} {monitor}", t("Fondo de bloqueo para", "Lock screen wallpaper for")))
+            .add_filter(t("Imágenes y vídeos", "Images and videos"), &["jpg", "jpeg", "png", "webp", "mp4", "mkv", "webm", "mov", "avi", "m4v", "gif"])
             .set_directory(carpeta)
             .pick_file();
         if let Some(ruta) = elegida {
@@ -513,12 +752,11 @@ fn elegir_imagen(ctx: egui::Context, enviar: Sender<(String, PathBuf)>, monitor:
 }
 
 fn tipografia(ui: &mut Ui, nombre: &str, valor: &mut String, familias: &[String]) {
-    ui.horizontal(|ui| {
-        let ancho = ui.label(nombre).rect.width();
-        ui.add_space((72.0 - ancho).max(0.0));
-        let elegida = if valor.is_empty() { "Inter (normal)".to_owned() } else { valor.clone() };
-        egui::ComboBox::from_id_salt(nombre).width(200.0).truncate().height(360.0).selected_text(elegida).show_ui(ui, |ui| {
-            ui.selectable_value(valor, String::new(), "Inter (normal)");
+    fila(ui, nombre, |ui| {
+        let normal = t("Inter (normal)", "Inter (default)");
+        let elegida = if valor.is_empty() { normal.to_owned() } else { valor.clone() };
+        egui::ComboBox::from_id_salt(nombre).width(190.0).truncate().height(360.0).selected_text(elegida).show_ui(ui, |ui| {
+            ui.selectable_value(valor, String::new(), normal);
             for f in familias {
                 ui.selectable_value(valor, f.clone(), f);
             }
@@ -526,32 +764,160 @@ fn tipografia(ui: &mut Ui, nombre: &str, valor: &mut String, familias: &[String]
     });
 }
 
-fn titulo(ui: &mut Ui, texto: &str) {
-    if ui.cursor().top() > ui.max_rect().top() + 4.0 {
-        ui.add_space(18.0);
-    }
-    ui.label(RichText::new(texto).size(18.0).family(egui::FontFamily::Name("fuerte".into())));
-    ui.add_space(4.0);
+fn tarjeta(ui: &mut Ui, dentro: impl FnOnce(&mut Ui)) {
+    Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        dentro(ui);
+    });
 }
 
-/// Botones juntos de los que siempre hay uno elegido.
+fn nota(ui: &mut Ui, texto: &str) {
+    ui.label(RichText::new(texto).weak().size(13.5));
+}
+
+/// Algo que se puede pulsar a todo lo ancho.
+fn renglon(ui: &mut Ui, alto: f32, elegido: bool, dentro: impl FnOnce(&mut Ui)) -> egui::Response {
+    let (caja, r) = ui.allocate_exact_size(vec2(ui.available_width(), alto), egui::Sense::click());
+    let v = ui.visuals();
+    if elegido {
+        ui.painter().rect_filled(caja, 9.0, v.selection.bg_fill);
+    } else if r.hovered() {
+        ui.painter().rect_filled(caja, 9.0, v.widgets.inactive.bg_fill.gamma_multiply(0.7));
+    }
+    let tinta = if elegido { v.selection.stroke.color } else { v.widgets.inactive.fg_stroke.color };
+    let mut hijo = ui.new_child(UiBuilder::new().max_rect(caja.shrink2(vec2(10.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+    hijo.style_mut().interaction.selectable_labels = false;
+    hijo.visuals_mut().override_text_color = elegido.then_some(tinta);
+    dentro(&mut hijo);
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// El nombre a la izquierda y con qué se cambia a la derecha.
+fn fila(ui: &mut Ui, nombre: &str, dentro: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.label(nombre);
+        ui.with_layout(Layout::right_to_left(Align::Center), dentro);
+    });
+}
+
+fn marcar(ui: &mut Ui, nombre: &str, valor: &mut bool) {
+    fila(ui, nombre, |ui| interruptor(ui, valor));
+}
+
+fn escribir(ui: &mut Ui, nombre: &str, valor: &mut String, hueco: &str, largo: usize) {
+    fila(ui, nombre, |ui| {
+        ui.add(egui::TextEdit::singleline(valor).hint_text(hueco).desired_width(180.0).char_limit(largo));
+    });
+}
+
+fn interruptor(ui: &mut Ui, valor: &mut bool) {
+    let (caja, mut r) = ui.allocate_exact_size(vec2(38.0, 22.0), egui::Sense::click());
+    if r.clicked() {
+        *valor = !*valor;
+        r.mark_changed();
+    }
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *valor, ""));
+    let a = ui.ctx().animate_bool_responsive(r.id, *valor);
+    let v = ui.visuals();
+    let fuerza = if ui.is_enabled() { 1.0 } else { 0.45 };
+    let fondo = v.widgets.inactive.bg_fill.lerp_to_gamma(v.selection.bg_fill, a).gamma_multiply(fuerza);
+    let bola = v.widgets.inactive.fg_stroke.color.lerp_to_gamma(v.selection.stroke.color, a).gamma_multiply(fuerza);
+    let p = ui.painter();
+    p.rect_filled(caja, 11.0, fondo);
+    if r.has_focus() {
+        p.rect_stroke(caja, 11.0, Stroke::new(1.5, v.widgets.inactive.fg_stroke.color), egui::StrokeKind::Outside);
+    }
+    p.circle_filled(egui::pos2(egui::lerp(caja.left() + 11.0..=caja.right() - 11.0, a), caja.center().y), 7.5, bola);
+    r.on_hover_cursor(egui::CursorIcon::PointingHand);
+}
+
+/// Las nueve zonas de la pantalla, en pequeño.
+fn elegir_zona(ui: &mut Ui, puesta: Zona) -> Option<Zona> {
+    let (caja, _) = ui.allocate_exact_size(vec2(84.0, 50.0), egui::Sense::hover());
+    let (medida, mut nueva) = (caja.size() / 3.0, None);
+    for zona in Zona::todas() {
+        let una = Rect::from_min_size(caja.min + vec2(zona.columna as f32, zona.fila as f32) * medida, medida).shrink(1.5);
+        let r = ui.interact(una, ui.scope_id().with(("zona", zona.fila, zona.columna)), egui::Sense::click());
+        let v = ui.visuals();
+        let color = if zona == puesta { v.selection.bg_fill } else if r.hovered() { v.widgets.active.bg_fill } else { v.widgets.inactive.bg_fill };
+        ui.painter().rect_filled(una, 3.0, color);
+        if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && zona != puesta {
+            nueva = Some(zona);
+        }
+    }
+    nueva
+}
+
+fn elegir_tono(ui: &mut Ui, tono: &mut Tono, c: &tema::Colores) {
+    ui.spacing_mut().item_spacing.x = 6.0;
+    let mut propio = if let Tono::Propio(x) = *tono { x } else { [255, 170, 90] };
+    let era = matches!(tono, Tono::Propio(_));
+    let r = ui.color_edit_button_srgb(&mut propio).on_hover_text(t("El que quieras", "Any colour"));
+    if r.changed() || (r.clicked() && !era) {
+        *tono = Tono::Propio(propio);
+    }
+    if era {
+        ui.painter().rect_stroke(r.rect.expand(2.5), 6.0, Stroke::new(1.5, c.texto), egui::StrokeKind::Outside);
+    }
+    for (cual, _) in TONOS.into_iter().rev() {
+        let (color, nombre) = match cual {
+            Tono::Tema => (c.sobre_fondo, t("Del tema", "From the theme")),
+            Tono::Acento => (c.acento, t("Acento", "Accent")),
+            Tono::Blanco => (Color32::WHITE, t("Blanco", "White")),
+            _ => (Color32::BLACK, t("Negro", "Black")),
+        };
+        let (caja, r) = ui.allocate_exact_size(vec2(24.0, 24.0), egui::Sense::click());
+        let p = ui.painter();
+        p.circle(caja.center(), 9.0, color, Stroke::new(1.0, c.texto.gamma_multiply(0.35)));
+        if *tono == cual {
+            p.circle_stroke(caja.center(), 11.5, Stroke::new(1.5, c.texto));
+        }
+        if r.on_hover_text(nombre).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            *tono = cual;
+        }
+    }
+}
+
+/// Botones juntos de los que siempre hay uno elegido, a todo lo ancho.
 fn segmentos<T: PartialEq + Copy>(ui: &mut Ui, valor: &mut T, opciones: &[(T, &str)]) {
-    Frame::new().fill(ui.visuals().extreme_bg_color).corner_radius(CornerRadius::same(9)).inner_margin(Margin::same(3)).show(ui, |ui| {
+    let ancho = ui.available_width() - 6.0;
+    segmentos_de(ui, ancho, valor, opciones);
+}
+
+fn segmentos_de<T: PartialEq + Copy>(ui: &mut Ui, ancho: f32, valor: &mut T, opciones: &[(T, &str)]) {
+    let v = ui.visuals();
+    // Fuera de una tarjeta el fondo ya es el oscuro.
+    let fondo = if ancho > 0.0 { v.extreme_bg_color } else { v.faint_bg_color };
+    Frame::new().fill(fondo).corner_radius(CornerRadius::same(9)).inner_margin(Margin::same(3)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            for (v, texto) in opciones {
-                ui.selectable_value(valor, *v, *texto);
+            ui.spacing_mut().button_padding.x = 4.0;
+            // Lo que sobra se reparte: así caben los nombres largos junto a los cortos.
+            let letra = egui::TextStyle::Button.resolve(ui.style());
+            let medidas: Vec<f32> = opciones.iter().map(|o| ui.painter().layout_no_wrap(o.1.to_owned(), letra.clone(), Color32::WHITE).size().x + 10.0).collect();
+            let sobra = (ancho - medidas.iter().sum::<f32>() - 2.0 * (opciones.len() - 1) as f32).max(0.0) / opciones.len() as f32;
+            for ((v, texto), medida) in opciones.iter().zip(medidas) {
+                if ui.add_sized(vec2(medida + sobra, 26.0), Button::selectable(*valor == *v, *texto)).clicked() {
+                    *valor = *v;
+                }
             }
         });
     });
 }
 
 fn deslizador(ui: &mut Ui, nombre: &str, valor: &mut u32, rango: std::ops::RangeInclusive<u32>, unidad: &str) {
-    ui.horizontal(|ui| {
-        let ancho = ui.label(nombre).rect.width();
-        ui.add_space((72.0 - ancho).max(0.0));
-        ui.spacing_mut().slider_width = 150.0;
+    fila(ui, nombre, |ui| {
+        ui.spacing_mut().slider_width = 120.0;
         ui.add(Slider::new(valor, rango).suffix(unidad));
+    });
+}
+
+/// Como `deslizador`, pero en 0 no pasa nunca.
+fn hasta(ui: &mut Ui, nombre: &str, valor: &mut u32, rango: std::ops::RangeInclusive<u32>, unidad: &str) {
+    fila(ui, nombre, |ui| {
+        ui.spacing_mut().slider_width = 100.0;
+        let nunca = t("Nunca", "Never");
+        ui.add(Slider::new(valor, rango).custom_formatter(|n, _| if n < 1.0 { nunca.to_owned() } else { format!("{n}{unidad}") }));
     });
 }
 
@@ -570,6 +936,7 @@ fn estilo(ctx: &egui::Context, c: &tema::Colores) {
         let v = &mut s.visuals;
         v.panel_fill = c.panel;
         v.window_fill = oscuro;
+        v.faint_bg_color = mezcla(0.06);
         v.extreme_bg_color = oscuro;
         v.weak_text_color = Some(c.tenue);
         v.selection.bg_fill = c.acento;

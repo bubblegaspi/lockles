@@ -79,7 +79,7 @@ pub fn preparar(ruta: &Path, ancho: u32, alto: u32, ajuste: Ajuste) -> Result<Fo
     let destino = archivo(ruta, ancho, alto, ajuste).ok_or_else(|| format!("no se puede leer {}", ruta.display()))?;
     let fondo = acabar(&abrir(ruta, ancho, alto)?, ajuste);
     if let Err(e) = guardar(&destino, &fondo) {
-        eprintln!("lockles: no se pudo guardar el fondo: {e}");
+        eprintln!("lockles: {}: {e}", crate::idioma::t("no se pudo guardar el fondo", "could not save the wallpaper"));
     }
     Ok(fondo)
 }
@@ -119,7 +119,7 @@ pub fn acabar(imagen: &RgbaImage, a: Ajuste) -> Fondo {
     let (reposo, escribiendo) = brillos(a);
     let curva = |(arriba, pierde): (f32, f32)| move |y: f32| arriba - pierde * suave((y - 0.5) / 0.5);
     let (reposo, escribiendo) = (curva(reposo), curva(escribiendo));
-    let nublado = (a.desenfocar != Desenfocar::Nunca).then(|| desenfoque::desenfocar(imagen, sigma(a.desenfoque, alto)));
+    let nublado = (a.desenfocar != Desenfocar::Nunca).then(|| desenfoque::desenfocar(imagen, sigma(a.desenfoque, alto.min(ancho))));
     let nitido = match &nublado {
         Some(n) if a.desenfocar == Desenfocar::Siempre => de_lineal(n, reposo),
         _ => oscurecer(imagen, reposo),
@@ -135,8 +135,8 @@ pub fn brillos(a: Ajuste) -> ((f32, f32), (f32, f32)) {
 }
 
 /// Curva en vez de recta: los valores bajos dan control fino y el máximo borra casi todo.
-pub fn sigma(desenfoque: u32, alto: u32) -> f32 {
-    80.0 * (desenfoque as f32 / 100.0).powf(1.7) * alto as f32 / 1080.0
+pub fn sigma(desenfoque: u32, lado: u32) -> f32 {
+    80.0 * (desenfoque as f32 / 100.0).powf(1.7) * lado as f32 / 1080.0
 }
 
 fn suave(x: f32) -> f32 {

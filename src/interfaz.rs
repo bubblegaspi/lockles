@@ -6,7 +6,8 @@ use crate::letras::Letras;
 use crate::opciones::{Desenfocar, Forma, FormatoFecha, Opciones};
 use crate::piezas::{Pieza, Que, Tono, Zona};
 use crate::sombras::Sombras;
-use crate::tema::{Clima, Colores};
+use crate::idioma::t;
+use crate::tema::{Avisos, Clima, Colores};
 use egui::epaint::RectShape;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
@@ -38,7 +39,11 @@ pub struct Estado {
     /// Al iniciar sesión, entre qué se elige.
     pub acceso: Option<Acceso>,
     pub clima: Option<Clima>,
-    pub avisos: u64,
+    pub avisos: Avisos,
+    /// Cuántas contraseñas se rechazaron desde que se bloqueó, y a qué hora fue la última.
+    pub intentos: (u32, String),
+    /// Se acaba de bloquear sola y basta con mover el ratón.
+    pub gracia: bool,
     pub cancion: Option<Cancion>,
 }
 
@@ -123,8 +128,9 @@ impl Pincel<'_> {
             Tono::Acento => c.acento,
             Tono::Blanco => Color32::WHITE,
             Tono::Negro => Color32::BLACK,
+            Tono::Propio([r, g, b]) => Color32::from_rgb(r, g, b),
         };
-        tono.gamma_multiply(a * self.alfa)
+        tono.gamma_multiply(a * self.alfa * self.pieza.opacidad as f32 / 100.0)
     }
 }
 
@@ -146,8 +152,8 @@ const ENTRE_LINEAS: f32 = 1.24;
 /// Lo que tarda una cifra en cambiar.
 const GIRO: f32 = 0.55;
 const RELOJ: &str = "reloj";
-const FUERTE: &str = "fuerte";
-const ICONOS: &str = "iconos";
+pub const FUERTE: &str = "fuerte";
+pub const ICONOS: &str = "iconos";
 
 pub fn tipografias(letras: &Letras, extra: Option<Arc<FontData>>) -> FontDefinitions {
     let mut f = FontDefinitions::empty();
@@ -230,26 +236,88 @@ pub fn hora(o: &Opciones) -> String {
     hora
 }
 
+/// La hora sin segundos, para contar cuándo pasó algo.
+pub fn hora_simple(o: &Opciones) -> String {
+    hora(&Opciones { segundos: false, ..o.clone() })
+}
+
 fn fecha(formato: FormatoFecha) -> String {
-    const DIAS: [&str; 7] = ["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"];
-    const MESES: [&str; 12] =
-        ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
+    const DIAS: [(&str, &str); 7] = [
+        ("Domingo", "Sunday"),
+        ("Lunes", "Monday"),
+        ("Martes", "Tuesday"),
+        ("Miércoles", "Wednesday"),
+        ("Jueves", "Thursday"),
+        ("Viernes", "Friday"),
+        ("Sábado", "Saturday"),
+    ];
+    const MESES: [(&str, &str); 12] = [
+        ("enero", "January"),
+        ("febrero", "February"),
+        ("marzo", "March"),
+        ("abril", "April"),
+        ("mayo", "May"),
+        ("junio", "June"),
+        ("julio", "July"),
+        ("agosto", "August"),
+        ("septiembre", "September"),
+        ("octubre", "October"),
+        ("noviembre", "November"),
+        ("diciembre", "December"),
+    ];
+    let ingles = t("es", "en") == "en";
     let tm = fecha_y_hora();
-    let (dia, mes) = (DIAS[tm.tm_wday as usize], MESES[tm.tm_mon as usize]);
+    let una = |(es, en)| t(es, en);
+    let (dia, mes) = (una(DIAS[tm.tm_wday as usize]), una(MESES[tm.tm_mon as usize]));
     let tres = |s: &str| s.chars().take(3).collect::<String>();
     match formato {
+        FormatoFecha::Larga if ingles => format!("{dia}, {mes} {}", tm.tm_mday),
         FormatoFecha::Larga => format!("{dia}, {} de {mes}", tm.tm_mday),
         FormatoFecha::Corta => format!("{} {} {}", tres(dia), tm.tm_mday, tres(mes)),
+        FormatoFecha::Numeros if mes_primero() => format!("{}/{}/{}", tm.tm_mon + 1, tm.tm_mday, tm.tm_year + 1900),
         FormatoFecha::Numeros => format!("{:02}/{:02}/{}", tm.tm_mday, tm.tm_mon + 1, tm.tm_year + 1900),
+        FormatoFecha::Iso => format!("{}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday),
+    }
+}
+
+/// 12/25/2026, como en Estados Unidos.
+fn mes_primero() -> bool {
+    let puesto = ["LC_ALL", "LC_TIME", "LANG"].iter().find_map(|v| std::env::var(v).ok().filter(|x| !x.is_empty()));
+    puesto.is_some_and(|l| l.starts_with("en_US"))
+}
+
+fn avisos(a: &Avisos, con_programas: bool) -> String {
+    let n = a.total;
+    if con_programas && !a.de.is_empty() {
+        const CABEN: usize = 3;
+        let uno = |(nombre, n): &(String, u64)| if *n > 1 { format!("{nombre} ({n})") } else { nombre.clone() };
+        let mut lista: Vec<String> = a.de.iter().take(CABEN).map(uno).collect();
+        if a.de.len() > CABEN {
+            lista.push(format!("+{}", a.de.len() - CABEN));
+        }
+        return lista.join(", ");
+    }
+    match n {
+        1 => t("1 aviso sin leer", "1 unread notification").into(),
+        _ => format!("{n} {}", t("avisos sin leer", "unread notifications")),
+    }
+}
+
+fn intentos((n, hora): &(u32, String)) -> String {
+    match n {
+        1 => format!("{} {hora}", t("1 intento fallido a las", "1 failed attempt at")),
+        _ => format!("{n} {} {hora}", t("intentos fallidos, el último a las", "failed attempts, the last one at")),
     }
 }
 
 fn saludo(e: &Estado) -> String {
     let o = &e.opciones;
     let saludo = match fecha_y_hora().tm_hour {
-        6..=12 => "Buenos días",
-        13..=20 => "Buenas tardes",
-        _ => "Buenas noches",
+        6..=11 => t("Buenos días", "Good morning"),
+        12 => t("Buenos días", "Good afternoon"),
+        13..=17 => t("Buenas tardes", "Good afternoon"),
+        18..=20 => t("Buenas tardes", "Good evening"),
+        _ => t("Buenas noches", "Good evening"),
     };
     let nombre = match (&e.acceso, o.nombre.trim()) {
         // El nombre elegido es el de quien puso las opciones: con más usuarios no sirve para todos.
@@ -321,7 +389,7 @@ impl Vista {
         let dt = (t - self.ultimo).as_secs_f32().min(1.0 / 30.0);
         self.ultimo = t;
         let todo = ui.max_rect();
-        let k = (todo.height() / 1080.0).clamp(0.3, 2.5);
+        let k = escala(todo.size());
         let p = ui.painter().clone();
         let mut accion = None;
         let mut sobre_boton = false;
@@ -411,7 +479,7 @@ impl Vista {
             let todas = g.get(ui.layer_id()).into_iter().flat_map(|l| l.all_entries()).enumerate().skip(debajo.0 + 1);
             todas.filter(|(i, _)| !(desde..hasta).contains(i)).map(|(_, f)| f.clone()).collect()
         });
-        p.set(debajo, self.sombras.de(ui.ctx(), formas, todo, k));
+        p.set(debajo, if e.opciones.sombras > 0 { self.sombras.de(ui.ctx(), formas, todo, k, e.opciones.sombras as f32 / 100.0) } else { Shape::Noop });
         self.lista_abierta &= principal && !matches!(e.fase, Fase::Comprobando | Fase::Abriendo);
         sigue |= seguir(&mut self.lista_vista, if self.lista_abierta { 1.0 } else { 0.0 }, dt, 18.0);
         if let Some(orden) = self.desplegar(ui, e, k, visible) {
@@ -431,12 +499,15 @@ impl Vista {
             Que::Clave if o.campo_siempre => 1.0,
             Que::Clave => self.despierta,
             Que::Musica => self.musica,
-            Que::Avisos => (e.avisos > 0) as u8 as f32,
+            Que::Avisos => (e.avisos.total > 0) as u8 as f32,
+            Que::Intentos => (e.intentos.0 > 0) as u8 as f32 * (1.0 - self.despierta),
             Que::Clima => e.clima.is_some() as u8 as f32,
             Que::Frase => !o.frase.trim().is_empty() as u8 as f32,
             // Para quien no sabe qué hacer: tarda un poco en salir.
+            Que::Pista if e.gracia => 1.0,
             Que::Pista => suave((espera - 1.2) / 0.8) * (1.0 - self.despierta) * if o.campo_siempre { 0.0 } else { 1.0 },
-            Que::Usuario | Que::Sesion | Que::Energia => e.acceso.is_some() as u8 as f32,
+            Que::Energia => 1.0,
+            Que::Usuario | Que::Sesion => e.acceso.is_some() as u8 as f32,
             Que::Reloj | Que::Fecha | Que::Saludo => 1.0,
         };
         propia * if pieza.en_todos && pieza.que != Que::Clave { 1.0 } else { self.foco }
@@ -515,7 +586,7 @@ impl Vista {
                 let abajo = if c.pieza.zona.fila == 1 { arriba.max(44.0) } else { 44.0 };
                 vec2(o.campo_ancho as f32, 58.0 + arriba + abajo) * c.k
             }
-            Que::Clima | Que::Avisos => {
+            Que::Clima | Que::Avisos | Que::Intentos => {
                 let (icono, texto) = icono_y_texto(p, c);
                 vec2(icono.size().x + 16.0 * c.k + texto.size().x, texto.size().y)
             }
@@ -541,7 +612,7 @@ impl Vista {
                 let (accion, encima) = energia(ui, c, caja);
                 return (accion, encima, false);
             }
-            Que::Clima | Que::Avisos => {
+            Que::Clima | Que::Avisos | Que::Intentos => {
                 let (icono, texto) = icono_y_texto(&p, c);
                 p.galley(pos2(caja.left(), caja.center().y - icono.size().y / 2.0), icono, Color32::WHITE);
                 p.galley(caja.right_top() - vec2(texto.size().x, 0.0), texto, Color32::WHITE);
@@ -800,7 +871,8 @@ impl Vista {
         let hueco = Rect::from_min_max(caja.min + vec2(medida.y * 1.15, 0.0), caja.max - vec2(medida.y * 1.15, 0.0));
         let vacio = (1.0 - self.puntos).clamp(0.0, 1.0);
         if vacio > 0.0 && e.fase != Fase::Abriendo {
-            p.text(centro, Align2::CENTER_CENTER, "Contraseña", FontId::proportional(18.0 * k), tenue.gamma_multiply(resto * vacio * 0.9));
+            let dice = Some(o.texto_campo.trim()).filter(|x| !x.is_empty()).unwrap_or(Que::Clave.nombre());
+            p.text(centro, Align2::CENTER_CENTER, dice, FontId::proportional(18.0 * k), tenue.gamma_multiply(resto * vacio * 0.9));
         }
         let separacion = 19.0 * k;
         let recorte = p.with_clip_rect(hueco);
@@ -849,12 +921,15 @@ impl Vista {
         let bajo = pos2(centro.x - sacudida, caja.bottom() + 20.0 * k);
         if let Fase::Error(motivo) = &e.fase {
             let a = suave(pasado / 0.2);
-            p.text(bajo, Align2::CENTER_TOP, motivo, FontId::proportional(18.0 * k), c.error.gamma_multiply(resto * a));
+            // Lo que dice PAM puede ser largo.
+            let mut job = LayoutJob::simple(motivo.clone(), FontId::proportional(18.0 * k), c.error.gamma_multiply(resto * a), 620.0 * k);
+            job.halign = egui::Align::Center;
+            p.galley(bajo, p.layout_job(job), Color32::WHITE);
         } else if self.mayus > 0.0 {
             p.text(
                 bajo,
                 Align2::CENTER_TOP,
-                "Bloq Mayús está activado",
+                crate::idioma::t("Bloq Mayús está activado", "Caps Lock is on"),
                 FontId::proportional(18.0 * k),
                 pincel.color(resto * self.mayus * 0.9),
             );
@@ -876,26 +951,47 @@ fn renglones(p: &Painter, c: &Pincel) -> Arc<egui::Galley> {
         Que::Fecha => (fecha(o.fecha), FontId::proportional(23.0 * c.k), 0.95),
         Que::Saludo => (saludo(c.e), fuente(FUERTE, 30.0 * c.k), 1.0),
         Que::Frase => (o.frase.trim().to_owned(), FontId::proportional(21.0 * c.k), 0.9),
-        _ => ("Escribe tu contraseña para entrar".into(), FontId::proportional(18.0 * c.k), 0.7),
+        _ if c.e.gracia => {
+            (t("Mueve el ratón para volver", "Move the mouse to come back").into(), FontId::proportional(18.0 * c.k), 0.7)
+        }
+        _ => (t("Escribe tu contraseña para entrar", "Type your password to unlock").into(), FontId::proportional(18.0 * c.k), 0.7),
     };
     let mut job = LayoutJob::simple(que, letra, c.color(brillo), 760.0 * c.k);
     job.halign = [egui::Align::LEFT, egui::Align::Center, egui::Align::RIGHT][c.pieza.zona.columna as usize];
     p.layout_job(job)
 }
 
-const BOTONES: [(Energia, &str); 3] = [(Energia::Suspender, "Suspender"), (Energia::Reiniciar, "Reiniciar"), (Energia::Apagar, "Apagar")];
+const BOTONES: [Energia; 3] = [Energia::Suspender, Energia::Reiniciar, Energia::Apagar];
+
+/// El tamaño de todo, sobre una pantalla de 1080. En un monitor vertical manda el ancho, para que lo de los lados quepa.
+pub fn escala(pantalla: egui::Vec2) -> f32 {
+    (pantalla.y / 1080.0).min(pantalla.x / 1400.0).clamp(0.3, 2.5)
+}
 
 fn energia(ui: &mut Ui, c: &Pincel, caja: Rect) -> (Option<Accion>, bool) {
     let p = ui.painter().clone();
     let (k, mut accion, mut encima) = (c.k, None, false);
-    for (i, (que, nombre)) in BOTONES.into_iter().enumerate() {
+    // El nombre sale debajo, o encima si está al pie de la pantalla; y hacia dentro.
+    let Zona { fila, columna } = c.pieza.zona;
+    let y = if fila == 2 { caja.top() - 8.0 * k } else { caja.bottom() + 8.0 * k };
+    let x = [caja.left(), caja.center().x, caja.right()][columna as usize];
+    let ancla = Align2([
+        [egui::Align::Min, egui::Align::Center, egui::Align::Max][columna as usize],
+        if fila == 2 { egui::Align::Max } else { egui::Align::Min },
+    ]);
+    for (i, que) in BOTONES.into_iter().enumerate() {
+        let nombre = match que {
+            Energia::Suspender => t("Suspender", "Suspend"),
+            Energia::Reiniciar => t("Reiniciar", "Restart"),
+            Energia::Apagar => t("Apagar", "Power off"),
+        };
         let centro = pos2(caja.left() + (15.0 + 44.0 * i as f32) * k, caja.center().y);
         let r = ui.interact(Rect::from_center_size(centro, vec2(44.0, 44.0) * k), ui.scope_id().with(nombre), Sense::click());
         let color = c.color(if r.hovered() { 1.0 } else { 0.8 });
         if r.hovered() {
             encima = true;
             p.circle_filled(centro, 20.0 * k, c.color(0.14));
-            texto(&p, caja.right_bottom() + vec2(0.0, 8.0 * k), Align2::RIGHT_TOP, nombre, FontId::proportional(16.0 * k), c.color(0.9));
+            texto(&p, pos2(x, y), ancla, nombre, FontId::proportional(16.0 * k), c.color(0.9));
         }
         if r.clicked() && !matches!(c.e.fase, Fase::Comprobando | Fase::Abriendo) {
             accion = Some(Accion::Energia(que));
@@ -935,7 +1031,8 @@ fn elegido(p: &Painter, c: &Pincel) -> Arc<egui::Galley> {
 fn icono_y_texto(p: &Painter, c: &Pincel) -> (Arc<egui::Galley>, Arc<egui::Galley>) {
     let (icono, que, brillo) = match (&c.pieza.que, &c.e.clima) {
         (Que::Clima, Some(clima)) => (clima.icono.clone(), clima.texto.clone(), 0.85),
-        _ => ("\u{f009a}".into(), format!("{} aviso{} sin leer", c.e.avisos, if c.e.avisos == 1 { "" } else { "s" }), 0.9),
+        (Que::Intentos, _) => ("\u{f0026}".into(), intentos(&c.e.intentos), 0.9),
+        _ => ("\u{f009a}".into(), avisos(&c.e.avisos, c.e.opciones.avisos_de), 0.9),
     };
     let (alto, icono_alto) = if c.pieza.que == Que::Clima { (23.0, 25.0) } else { (19.0, 21.0) };
     let color = c.color(brillo);

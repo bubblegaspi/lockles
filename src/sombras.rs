@@ -115,7 +115,7 @@ struct Silueta {
 
 impl Sombras {
     /// La sombra de `formas`, para ponerla debajo de ellas.
-    pub fn de(&self, ctx: &Context, formas: Vec<ClippedShape>, caja: Rect, k: f32) -> Shape {
+    pub fn de(&self, ctx: &Context, formas: Vec<ClippedShape>, caja: Rect, k: f32, fuerza: f32) -> Shape {
         let atlas = ctx.fonts(|f| f.font_image_resolution());
         let mut s = Silueta { vertices: Vec::new(), indices: Vec::new(), tramos: Vec::new(), atlas, k };
         for p in ctx.tessellate(formas, ctx.pixels_per_point()) {
@@ -126,7 +126,7 @@ impl Sombras {
                 // Los colores vienen ya multiplicados por su opacidad.
                 let claridad = (0.299 * r + 0.587 * g + 0.114 * b) / a.max(0.001);
                 let clara = ((claridad - 0.22) / 0.16).clamp(0.0, 1.0);
-                s.vertices.extend([v.pos.x, v.pos.y, v.uv.x, v.uv.y, a * clara, a * (1.0 - clara)]);
+                s.vertices.extend([v.pos.x, v.pos.y, v.uv.x, v.uv.y, a * clara * fuerza, a * (1.0 - clara) * fuerza]);
             }
             s.indices.extend(malla.indices.iter().map(|i| i + inicio));
             s.tramos.push((malla.texture_id == TextureId::default(), malla.indices.len()));
@@ -142,7 +142,7 @@ impl Sombras {
             }
             // SAFETY: egui llama con su contexto activo.
             if let Err(e) = unsafe { m.pintar(pintor, &info, &s) } {
-                eprintln!("lockles: sin sombras: {e}");
+                eprintln!("lockles: {}: {e}", crate::idioma::t("sin sombras", "no shadows"));
                 m.fallo = true;
             }
         };
@@ -170,13 +170,13 @@ impl Memoria {
         let gl = pintor.gl();
         let px = info.viewport_in_pixels();
         let medida = (px.width_px.max(1), px.height_px.max(1));
-        let letras = pintor.texture(TextureId::default()).ok_or("faltan las letras")?;
+        let letras = pintor.texture(TextureId::default()).ok_or("texture?")?;
         unsafe {
             let destino = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
             if self.gpu.is_none() {
                 self.gpu = Some(Gpu::nueva(gl)?);
             }
-            let g = self.gpu.as_mut().ok_or("sin memoria")?;
+            let g = self.gpu.as_mut().ok_or("memory?")?;
             gl.active_texture(glow::TEXTURE0);
             gl.disable(glow::SCISSOR_TEST);
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(g.fbo));

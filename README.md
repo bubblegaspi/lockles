@@ -11,6 +11,7 @@ Pantalla de bloqueo para Wayland que bloquea al instante, sea cual sea el fondo,
   quitan. Hay cinco diseños ya hechos.
 - **Fondos animados** (opcional, con [papples](https://github.com/bubblegaspi/papples)). El vídeo se decodifica en otro
   proceso: si falla, queda la imagen.
+- **Opcional:** unos segundos de gracia si se bloqueó sola, apagar los monitores al rato, intentos fallidos y botones de energía.
 - **Desenfoque** siempre, nunca o solo al escribir, con transiciones suaves.
 - **Segura ante fallos:** si la pantalla se cae, la sesión sigue bloqueada y vuelve a aparecer.
 
@@ -34,26 +35,34 @@ En Hyprland, para que pueda volver si se cae, `misc:allow_session_lock_restore` 
 general {
     lock_cmd = ~/.local/bin/lockles
     before_sleep_cmd = loginctl lock-session
+    inhibit_sleep = 3            # no suspende hasta que esté bloqueada
+}
+listener {
+    timeout = 600
+    on-timeout = ~/.local/bin/lockles idle
 }
 ```
 
 La contraseña se comprueba con el servicio de PAM `lockles` si existe (`/etc/pam.d/lockles`); si no, con `hyprlock`,
-`system-auth` o `login`. **Pruébalo antes con `lockles probar`**, que se abre solo a los 10 segundos.
+`system-auth` o `login`. **Pruébalo antes con `lockles test`**, que se abre solo a los 10 segundos.
 
 ## Usar
 
 ```
 lockles                   bloquea la pantalla
-lockles probar [segundos] bloquea y se abre solo al rato (10 si no se indica)
-lockles opciones          ventana de opciones con vista previa
-lockles preparar          deja listos los fondos, para que ya estén al bloquear
+lockles idle              lo mismo, para cuando se bloquea sola: respeta los segundos de gracia
+lockles test [segundos]   bloquea y se abre solo al rato (10 si no se indica)
+lockles settings          ventana de opciones con vista previa
+lockles prepare           deja listos los fondos, para que ya estén al bloquear
 pkill -USR1 lockles       abre desde fuera (por ejemplo, desde otra TTY)
 ```
 
 ## Configurar
 
-`lockles opciones` cambia todo y lo guarda en `~/.config/lockles/opciones`, un archivo de texto con cada opción explicada.
-Los fondos se eligen ahí mismo (`fondo.DP-1 = /ruta/imagen.jpg`).
+`lockles settings` cambia todo y lo guarda en `~/.config/lockles/opciones`, un archivo de texto con cada opción explicada.
+Los fondos se eligen ahí mismo, uno por monitor si quieres; sin elegir ninguno usa los de papples.
+
+Los textos salen en español o en inglés según el idioma del sistema; las órdenes son las mismas en los dos.
 
 También toma lo que publiquen otros programas, si existe. Todo es opcional:
 
@@ -62,7 +71,7 @@ También toma lo que publiquen otros programas, si existe. Todo es opcional:
 | `~/.config/hypr/hyprlock-wallpapers.conf` | fondos por monitor, sin guiones: `$wall_DP3 = /ruta/imagen.jpg`, y `$video_DP3` para el vídeo |
 | `~/.cache/osd-theme/hyprlock-colors.conf` | colores: `$accent = rgba(dfe5f0ff)`; también `panel`, `fg`, `dim`, `accentText`, `error` y `wallText` |
 | `~/.cache/osd-lock/tiempo` | el clima: un icono y un texto |
-| `~/.cache/osd-lock/estado.json` | avisos sin leer: `{"notices": 3}` |
+| `~/.cache/osd-lock/estado.json` | avisos sin leer: `{"notices": 3}`, y de qué programas: `"apps": [{"name": "Correo", "count": 2}]` |
 
 ## Código
 
@@ -76,6 +85,7 @@ También toma lo que publiquen otros programas, si existe. Todo es opcional:
 | `src/pam.rs` | comprobar la contraseña |
 | `src/tema.rs`, `src/vigia.rs` | tema y opciones, y sus cambios con la pantalla ya bloqueada |
 | `src/opciones.rs`, `src/ventana.rs` | el archivo de opciones y la ventana que lo edita |
+| `src/idioma.rs` | los textos, en español e inglés |
 | `src/acceso.rs`, `src/lib.rs` | la misma pantalla para iniciar sesión; la usa loggles |
 
 `LOCKLES_TIEMPOS=1` muestra cuánto tarda cada paso.

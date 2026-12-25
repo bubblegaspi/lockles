@@ -17,6 +17,8 @@ pub enum FormatoFecha {
     Larga,
     Corta,
     Numeros,
+    /// 2026-12-25
+    Iso,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,9 +64,25 @@ pub struct Opciones {
     pub campo_ancho: u32,
     pub campo_siempre: bool,
     pub candado: bool,
+    /// Lo que dice el campo vacío. Sin nada: «Contraseña».
+    pub texto_campo: String,
+
+    /// Sombra de los textos, de 0 a 100.
+    pub sombras: u32,
+    /// Qué programas mandaron los avisos, y no solo cuántos son.
+    pub avisos_de: bool,
+    /// Segundos sin escribir hasta que se va el campo de contraseña.
+    pub reposo: u32,
+    /// Segundos en los que se abre con solo mover el ratón, si se bloqueó sola (`lockles idle`). 0: nunca.
+    pub gracia: u32,
+    /// Minutos sin tocar nada hasta que se apagan los monitores. 0: nunca.
+    pub apagar: u32,
 }
 
 pub const MARGENES: std::ops::RangeInclusive<u32> = 16..=240;
+pub const REPOSOS: std::ops::RangeInclusive<u32> = 3..=60;
+pub const GRACIAS: std::ops::RangeInclusive<u32> = 0..=30;
+pub const APAGADOS: std::ops::RangeInclusive<u32> = 0..=60;
 pub const ANCHOS: std::ops::RangeInclusive<u32> = 240..=700;
 
 impl Default for Opciones {
@@ -91,11 +109,18 @@ impl Default for Opciones {
             campo_ancho: 360,
             campo_siempre: false,
             candado: true,
+            texto_campo: String::new(),
+            sombras: 100,
+            avisos_de: false,
+            reposo: 10,
+            gracia: 0,
+            apagar: 0,
         }
     }
 }
 
-const FECHAS: [(FormatoFecha, &str); 3] = [(FormatoFecha::Larga, "larga"), (FormatoFecha::Corta, "corta"), (FormatoFecha::Numeros, "numeros")];
+const FECHAS: [(FormatoFecha, &str); 4] =
+    [(FormatoFecha::Larga, "larga"), (FormatoFecha::Corta, "corta"), (FormatoFecha::Numeros, "numeros"), (FormatoFecha::Iso, "iso")];
 const FORMAS: [(Forma, &str); 3] = [(Forma::Capsula, "capsula"), (Forma::Recta, "recta"), (Forma::Linea, "linea")];
 
 fn elegir<T: Copy>(lista: &[(T, &str)], valor: &str, antes: T) -> T {
@@ -153,6 +178,12 @@ impl Opciones {
                 "campo-ancho" => o.campo_ancho = numero(o.campo_ancho, *ANCHOS.start(), *ANCHOS.end()),
                 "campo-siempre" => o.campo_siempre = si(o.campo_siempre),
                 "candado" => o.candado = si(o.candado),
+                "texto-campo" => o.texto_campo = valor.into(),
+                "sombras" => o.sombras = numero(o.sombras, 0, 100),
+                "avisos-programas" => o.avisos_de = si(o.avisos_de),
+                "reposo" => o.reposo = numero(o.reposo, *REPOSOS.start(), *REPOSOS.end()),
+                "gracia" => o.gracia = numero(o.gracia, *GRACIAS.start(), *GRACIAS.end()),
+                "apagar-monitores" => o.apagar = numero(o.apagar, *APAGADOS.start(), *APAGADOS.end()),
                 // Como se llamaban antes de que cada elemento tuviera su línea.
                 "reloj" => {
                     if valor == "centro" {
@@ -169,7 +200,7 @@ impl Opciones {
                 _ => {
                     if let Some(cual) = nombre.strip_prefix("elemento.") {
                         // En el orden en que aparecen; los que no estén quedan detrás.
-                        if let Some((que, _, _)) = piezas::TODAS.iter().find(|p| p.1 == cual)
+                        if let Some((que, _)) = piezas::TODAS.iter().find(|p| p.1 == cual)
                             && let Some(i) = o.piezas.iter().skip(leidas).position(|p| p.que == *que)
                         {
                             let pieza = o.piezas.remove(leidas + i).leer(valor);
@@ -192,13 +223,13 @@ impl Opciones {
     fn a_texto(&self) -> String {
         let si = |b: bool| if b { "si" } else { "no" };
         let mut t = format!(
-            "# Opciones de lockles. Se cambian aquí o con: lockles opciones\n\n\
+            "# Opciones de lockles. Se cambian aquí o con: lockles settings\n\n\
              # nunca, al-escribir, siempre\ndesenfocar = {}\n\
              # 0 a 100\ndesenfoque = {}\n\
              # 20 a 100\nbrillo = {}\n\
              # si, no: los fondos que son un vídeo se mueven\nanimado = {}\n\n\
              # Elementos, en el orden en que se apilan: si/no, arriba/medio/abajo, izquierda/centro/derecha,\n\
-             # tamaño (50 a 250), color (tema, acento, blanco, negro) y monitores (todos, activo).\n\
+             # tamaño (50 a 250), color (tema, acento, blanco, negro, #rrggbb), opacidad (80%) y monitores (todos, activo).\n\
              # «junto» lo pone en la misma línea que el anterior.\n",
             match self.desenfocar {
                 Desenfocar::Nunca => "nunca",
@@ -217,11 +248,17 @@ impl Opciones {
             "\n# Distancia a los bordes, de 16 a 240\nmargen = {}\n\
              # Tipografías instaladas; vacío es Inter\nletra = {}\nletra-reloj = {}\n\n\
              12-horas = {}\nsegundos = {}\nreloj-apilado = {}\n\
-             # larga, corta, numeros\nformato-fecha = {}\n\
+             # larga, corta, numeros, iso\nformato-fecha = {}\n\
              # \\n separa líneas\nfrase = {}\n\
              # Para el saludo; vacío es el del usuario\nnombre = {}\n\
              # De la música\ncaratula = {}\ncontroles = {}\n\n\
-             # Contraseña: capsula, recta, linea\ncampo = {}\ncampo-ancho = {}\ncampo-siempre = {}\ncandado = {}\n\n\
+             # Contraseña: capsula, recta, linea\ncampo = {}\ncampo-ancho = {}\ncampo-siempre = {}\ncandado = {}\n\
+             # Lo que dice el campo vacío\ntexto-campo = {}\n\n\
+             # Sombra de los textos, 0 a 100\nsombras = {}\n\
+             # Qué programas mandaron los avisos, y no solo cuántos son\navisos-programas = {}\n\
+             # Segundos sin escribir hasta que se va el campo\nreposo = {}\n\
+             # Segundos en los que se abre con mover el ratón si se bloqueó sola, con: lockles idle (0: nunca)\ngracia = {}\n\
+             # Minutos sin tocar nada hasta apagar los monitores (0: nunca)\napagar-monitores = {}\n\n\
              # Fondo propio de un monitor: fondo.DP-1 = /ruta/imagen.jpg, o un vídeo (sin esta línea usa el del tema)\n",
             self.margen,
             self.letra,
@@ -238,6 +275,12 @@ impl Opciones {
             self.campo_ancho,
             si(self.campo_siempre),
             si(self.candado),
+            self.texto_campo,
+            self.sombras,
+            si(self.avisos_de),
+            self.reposo,
+            self.gracia,
+            self.apagar,
         );
         for (monitor, ruta) in &self.fondos {
             t += &format!("fondo.{monitor} = {}\n", ruta.display());
@@ -294,6 +337,12 @@ mod pruebas {
             frase: "hola = #1\nadiós".into(),
             campo: Forma::Linea,
             segundos: true,
+            texto_campo: "Pasa".into(),
+            sombras: 30,
+            avisos_de: true,
+            reposo: 20,
+            gracia: 5,
+            apagar: 15,
             ..Default::default()
         };
         piezas::mover(&mut o.piezas, Que::Musica, Zona::nueva(0, 2), 0);

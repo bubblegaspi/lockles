@@ -62,12 +62,32 @@ fn paredes() -> String {
 
 /// La imagen de bloqueo de cada monitor, el mismo archivo que cambia `bin/lock wallpaper`.
 pub fn fondos() -> Fondos {
-    leer_fondos(&paredes(), "$wall_")
+    let propios = leer_fondos(&paredes(), "$wall_");
+    if propios.is_empty() { de_papples() } else { propios }
+}
+
+/// Sin fondos de bloqueo, los del escritorio, si los pone papples.
+fn de_papples() -> Fondos {
+    use std::io::{Read, Write};
+    let preguntar = || {
+        let enchufe = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join("papples.sock");
+        let mut s = std::os::unix::net::UnixStream::connect(enchufe).ok()?;
+        s.set_read_timeout(Some(std::time::Duration::from_millis(150))).ok()?;
+        s.write_all(br#"{"order":"status"}"#).ok()?;
+        s.shutdown(std::net::Shutdown::Write).ok()?;
+        let mut texto = String::new();
+        s.read_to_string(&mut texto).ok()?;
+        serde_json::from_str::<serde_json::Value>(&texto).ok()
+    };
+    let v = preguntar().unwrap_or_default();
+    let uno = |(m, x): (&String, &serde_json::Value)| Some((m.replace('-', ""), PathBuf::from(x["path"].as_str()?)));
+    v["monitors"].as_object().map(|m| m.iter().filter_map(uno).collect()).unwrap_or_default()
 }
 
 /// El vídeo del que se sacó esa imagen, en los monitores donde lo hay.
 pub fn videos() -> Fondos {
-    leer_fondos(&paredes(), "$video_")
+    let texto = paredes();
+    if leer_fondos(&texto, "$wall_").is_empty() { de_papples() } else { leer_fondos(&texto, "$video_") }
 }
 
 fn leer_fondos(texto: &str, cual: &str) -> Fondos {
@@ -131,13 +151,22 @@ fn leer_clima(texto: &str) -> Option<Clima> {
     (!texto.is_empty()).then_some(Clima { icono, texto })
 }
 
-/// Avisos sin leer, si la barra los publica en `~/.cache/osd-lock/estado.json`.
-pub fn avisos() -> u64 {
-    std::fs::read_to_string(casa().join(".cache/osd-lock/estado.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| v.get("notices")?.as_u64())
-        .unwrap_or(0)
+/// Los avisos sin leer, y cuántos son de cada programa.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Avisos {
+    pub total: u64,
+    pub de: Vec<(String, u64)>,
+}
+
+/// Los que la barra publica en `~/.cache/osd-lock/estado.json`, si lo hace.
+pub fn avisos() -> Avisos {
+    leer_avisos(&std::fs::read_to_string(casa().join(".cache/osd-lock/estado.json")).unwrap_or_default())
+}
+
+fn leer_avisos(texto: &str) -> Avisos {
+    let v: serde_json::Value = serde_json::from_str(texto).unwrap_or_default();
+    let uno = |a: &serde_json::Value| Some((a["name"].as_str().filter(|n| !n.trim().is_empty())?.trim().to_owned(), a["count"].as_u64().unwrap_or(1)));
+    Avisos { total: v["notices"].as_u64().unwrap_or(0), de: v["apps"].as_array().map(|a| a.iter().filter_map(uno).collect()).unwrap_or_default() }
 }
 
 #[cfg(test)]
@@ -150,6 +179,14 @@ mod pruebas {
         assert_eq!(c.icono, "\u{f0590}");
         assert_eq!(c.texto, "20° Muy nublado");
         assert!(leer_clima("").is_none());
+    }
+
+    #[test]
+    fn avisos_con_y_sin_programas() {
+        assert_eq!(leer_avisos(r#"{"notices": 3}"#), Avisos { total: 3, de: vec![] });
+        let a = leer_avisos(r#"{"notices": 3, "apps": [{"name": "Discord", "count": 2}, {"name": " "}, {"name": "Correo"}]}"#);
+        assert_eq!(a.de, [("Discord".to_owned(), 2), ("Correo".to_owned(), 1)]);
+        assert_eq!(leer_avisos(""), Avisos::default());
     }
 
     #[test]

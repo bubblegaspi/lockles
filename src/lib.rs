@@ -6,6 +6,7 @@ pub mod bloqueo;
 mod desenfoque;
 pub mod fondo;
 mod gl;
+pub mod idioma;
 pub mod interfaz;
 mod letras;
 mod musica;
@@ -17,6 +18,7 @@ pub mod tema;
 pub mod ventana;
 mod vigia;
 
+use idioma::t;
 use std::os::fd::AsRawFd;
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
@@ -32,6 +34,9 @@ pub fn proteger() {
     // SAFETY: llamadas simples. Impide que otro proceso lea la contraseña de la memoria.
     unsafe {
         libc::prctl(libc::PR_SET_DUMPABLE, 0);
+        // PAM da sus mensajes en el idioma que diga esto.
+        libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+        libc::setlocale(libc::LC_MESSAGES, c"".as_ptr());
         // El cerrojo de `unico` lo guarda esta pantalla, pero no lo que lance (música, tipografías, vídeo): si
         // algo de eso la sobreviviera, el próximo bloqueo creería que ya hay uno.
         libc::close_range(3, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC as i32);
@@ -41,7 +46,7 @@ pub fn proteger() {
 /// Lanza la pantalla (este mismo programa con `argumentos`) y la vuelve a lanzar si se cae. Mientras tanto el compositor deja todo tapado.
 pub fn vigilar(argumentos: &[String]) -> ExitCode {
     let Some(_unico) = unico() else {
-        eprintln!("lockles: la pantalla ya está bloqueada");
+        eprintln!("lockles: {}", t("la pantalla ya está bloqueada", "the screen is already locked"));
         return ExitCode::SUCCESS;
     };
     let programa = std::env::current_exe().unwrap_or_else(|_| "lockles".into());
@@ -56,11 +61,14 @@ pub fn vigilar(argumentos: &[String]) -> ExitCode {
         match orden.status().map(|e| e.code()) {
             Ok(Some(0)) => return ExitCode::SUCCESS,
             Ok(Some(SALIDA_SIN_BLOQUEO)) => return ExitCode::from(SALIDA_SIN_BLOQUEO as u8),
-            otro => eprintln!("lockles: la pantalla se cayó ({otro:?}), se lanza de nuevo sin fondo animado"),
+            otro => eprintln!(
+                "lockles: {} ({otro:?})",
+                t("la pantalla se cayó, se lanza de nuevo sin fondo animado", "the lock screen crashed, starting it again without video")
+            ),
         }
         caidas = if inicio.elapsed() < Duration::from_secs(5) { caidas + 1 } else { 1 };
         if caidas >= 5 {
-            eprintln!("lockles: se cae siempre, se deja de intentar");
+            eprintln!("lockles: {}", t("se cae siempre, se deja de intentar", "it keeps crashing, giving up"));
             return ExitCode::FAILURE;
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -86,22 +94,22 @@ fn unico() -> Option<std::fs::File> {
 pub fn preparar() -> ExitCode {
     let medidas = bloqueo::medidas();
     if medidas.is_empty() {
-        eprintln!("lockles: no se encontraron monitores");
+        eprintln!("lockles: {}", t("no se encontraron monitores", "no monitors found"));
         return ExitCode::FAILURE;
     }
     let (opciones, del_tema) = (opciones::Opciones::leer(), tema::fondos());
     let uno = |nombre: &str, (ancho, alto): (u32, u32)| {
         let Some(ruta) = opciones.fondo(&del_tema, nombre) else {
-            println!("{nombre}: sin fondo");
+            println!("{nombre}: {}", t("sin fondo", "no wallpaper"));
             return true;
         };
         let ajuste = (&opciones).into();
         if fondo::guardado(&ruta, ancho, alto, ajuste).is_some() {
-            println!("{nombre}: ya estaba listo, {}", ruta.display());
+            println!("{nombre}: {}, {}", t("ya estaba listo", "already prepared"), ruta.display());
             return true;
         }
         match fondo::preparar(&ruta, ancho, alto, ajuste) {
-            Ok(_) => println!("{nombre}: listo, {}", ruta.display()),
+            Ok(_) => println!("{nombre}: {}, {}", t("listo", "ready"), ruta.display()),
             Err(e) => {
                 eprintln!("{nombre}: {e}");
                 return false;

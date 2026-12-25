@@ -3,17 +3,18 @@
 //! El orden importa: primero se bloquea con el fondo ya preparado (memoria compartida, sin GPU)
 //! y recién después se arranca OpenGL, que es lo lento.
 
-use crate::acceso::Acceso;
+use crate::acceso::{self, Acceso};
 use crate::animado::{Acabado, Programas, Proyector};
 use crate::fondo::{self, Ajuste, Fondo};
 use crate::gl::{Gl, Lienzo};
+use crate::idioma::t;
 use crate::interfaz::{self, Accion, Estado, Fase, Texturas, Vista};
 use crate::letras::Letras;
 use crate::musica::{self, LADO_CARATULA, Novedad};
 use crate::opciones::Opciones;
 use crate::piezas::{self, Que};
 use crate::{SALIDA_SIN_BLOQUEO, SIN_VIDEO, pam, tema, vigia};
-use egui::{Event, PointerButton, RawInput, Rect, Vec2, pos2};
+use egui::{Event, PointerButton, Pos2, RawInput, Rect, Vec2, pos2};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
 use smithay_client_toolkit::output::{OutputHandler, OutputInfo, OutputState};
 use smithay_client_toolkit::reexports::calloop::channel::{self, Sender};
@@ -38,10 +39,11 @@ use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_buffer, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, QueueHandle};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use wayland_protocols_wlr::output_power_management::v1::client::zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1;
+use wayland_protocols_wlr::output_power_management::v1::client::zwlr_output_power_v1::{Mode as Encendido, ZwlrOutputPowerV1};
 use zeroize::Zeroizing;
 
 /// Sin tocar nada durante este tiempo, el campo de contraseña se esconde.
-const REPOSO: Duration = Duration::from_secs(10);
 /// Si un monitor no pide otro cuadro en este tiempo, está apagado: el vídeo se pausa.
 const APAGADO: Duration = Duration::from_millis(700);
 /// Reservado de una vez: si la cadena creciera, quedarían copias de la contraseña en memoria.
@@ -119,6 +121,13 @@ struct App {
     estado: Estado,
     principal: Option<wl_surface::WlSurface>,
     ultima_actividad: Instant,
+    /// Lo último que se tocó, también mover el ratón.
+    ultimo_gesto: Instant,
+    /// Hasta cuándo hay gracia, contando el tiempo suspendido, y dónde estaba el ratón.
+    gracia: Option<(Duration, Option<Pos2>)>,
+    energia: SimpleGlobal<ZwlrOutputPowerManagerV1, 1>,
+    /// Los monitores apagados.
+    apagados: Vec<ZwlrOutputPowerV1>,
     hora: String,
     caratula: Option<(String, Vec<u8>)>,
     letras: Letras,
@@ -134,10 +143,11 @@ struct App {
 
 /// Bloquea hasta que se abra. Devuelve el código de salida del proceso.
 /// Con `acceso` no desbloquea nada: sirve para iniciar una sesión.
-pub fn bloquear(probar: Option<Duration>, acceso: Option<Acceso>) -> i32 {
+/// `sola`: se bloqueó por no usarla, y durante la gracia de las opciones se abre con solo mover el ratón.
+pub fn bloquear(probar: Option<Duration>, sola: bool, acceso: Option<Acceso>) -> i32 {
     let inicio = Instant::now();
     let Ok(conexion) = Connection::connect_to_env() else {
-        eprintln!("lockles: no hay una sesión de Wayland");
+        eprintln!("lockles: {}", t("no hay una sesión de Wayland", "there is no Wayland session"));
         return SALIDA_SIN_BLOQUEO;
     };
     let (globales, mut cola) = match registry_queue_init(&conexion) {
@@ -153,7 +163,7 @@ pub fn bloquear(probar: Option<Duration>, acceso: Option<Acceso>) -> i32 {
     let (mensajes, recibir) = channel::channel();
 
     let (Ok(compositor), Ok(shm)) = (CompositorState::bind(&globales, &qh), Shm::bind(&globales, &qh)) else {
-        eprintln!("lockles: el compositor no ofrece lo básico (wl_compositor, wl_shm)");
+        eprintln!("lockles: {} (wl_compositor, wl_shm)", t("el compositor no ofrece lo básico", "the compositor lacks the basics"));
         return SALIDA_SIN_BLOQUEO;
     };
     let pedir = SessionLockState::new(&globales, &qh);
@@ -196,10 +206,16 @@ pub fn bloquear(probar: Option<Duration>, acceso: Option<Acceso>) -> i32 {
             acceso,
             clima: tema::clima(),
             avisos: tema::avisos(),
+            intentos: (0, String::new()),
+            gracia: false,
             cancion: None,
         },
         principal: None,
         ultima_actividad: inicio,
+        ultimo_gesto: inicio,
+        gracia: None,
+        energia: SimpleGlobal::bind(&globales, &qh).expect("zwlr_output_power_manager_v1"),
+        apagados: Vec::new(),
         hora: String::new(),
         caratula: None,
         letras: Letras::default(),
@@ -212,6 +228,12 @@ pub fn bloquear(probar: Option<Duration>, acceso: Option<Acceso>) -> i32 {
         qh: qh.clone(),
     };
 
+    // Tras una caída ya no: sería una forma de abrirla.
+    if sola && !app.sin_video && app.estado.opciones.gracia > 0 {
+        app.gracia = Some((desde_que_arranco() + Duration::from_secs(app.estado.opciones.gracia as u64), None));
+        app.estado.gracia = true;
+    }
+
     // Nombres y medidas de los monitores.
     if let Err(e) = cola.roundtrip(&mut app) {
         eprintln!("lockles: {e}");
@@ -220,7 +242,7 @@ pub fn bloquear(probar: Option<Duration>, acceso: Option<Acceso>) -> i32 {
     match pedir.lock(&qh) {
         Ok(b) => app.bloqueo = Some(b),
         Err(_) => {
-            eprintln!("lockles: este compositor no permite bloquear la pantalla (ext-session-lock)");
+            eprintln!("lockles: {} (ext-session-lock)", t("este compositor no permite bloquear la pantalla", "this compositor cannot lock the screen"));
             return SALIDA_SIN_BLOQUEO;
         }
     }
@@ -236,7 +258,7 @@ pub fn bloquear(probar: Option<Duration>, acceso: Option<Acceso>) -> i32 {
     WaylandSource::new(conexion, cola).insert(bucle.clone()).expect("fuente de Wayland");
     let fuente = |r: Result<_, _>| {
         if r.is_err() {
-            eprintln!("lockles: no se pudo agregar una fuente de eventos");
+            eprintln!("lockles: {}", t("no se pudo agregar una fuente de eventos", "could not add an event source"));
         }
     };
     fuente(bucle.insert_source(recibir, |e, _, app: &mut App| {
@@ -274,12 +296,20 @@ pub fn bloquear(probar: Option<Duration>, acceso: Option<Acceso>) -> i32 {
 
     while app.fin.is_none() {
         if let Err(e) = eventos.dispatch(None, &mut app) {
-            eprintln!("lockles: se perdió la conexión con el compositor: {e}");
+            eprintln!("lockles: {}: {e}", t("se perdió la conexión con el compositor", "lost the connection to the compositor"));
             return SALIDA_SIN_BLOQUEO;
         }
         app.arrancar_gl();
     }
     app.fin.unwrap_or(0)
+}
+
+/// El tiempo desde que arrancó el equipo, también el que estuvo suspendido.
+fn desde_que_arranco() -> Duration {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `t` es válido.
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut t) };
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
 }
 
 fn leer_opciones(acceso: Option<&Acceso>) -> Opciones {
@@ -351,7 +381,7 @@ impl App {
         let m = &self.monitores[i];
         let (ancho, alto) = m.real;
         let Ok(mut memoria) = RawPool::new(ancho as usize * alto as usize * 4, &self.shm) else {
-            eprintln!("lockles: no hay memoria compartida para {}", m.nombre);
+            eprintln!("lockles: {}: {}", m.nombre, t("no hay memoria compartida", "no shared memory"));
             return;
         };
         let destino = memoria.mmap();
@@ -420,7 +450,7 @@ impl App {
 
     /// Sin OpenGL queda el fondo a la vista y se puede escribir la contraseña a ciegas.
     fn sin_gl(&mut self, error: &str) {
-        eprintln!("lockles: sin OpenGL, se sigue solo con el fondo: {error}");
+        eprintln!("lockles: {}: {error}", t("sin OpenGL, se sigue solo con el fondo", "no OpenGL, only the wallpaper is shown"));
         self.gl_fallo = true;
     }
 
@@ -453,7 +483,7 @@ impl App {
             let medida = m.real;
             let proyector = ruta.and_then(|ruta| {
                 let ya = self.proyectores.iter().find(|p| p.ruta == ruta && p.medida == medida).map(|p| p.id);
-                ya.or_else(|| self.lanzar(&ruta, medida).inspect_err(|e| eprintln!("lockles: fondo animado: {e}")).ok())
+                ya.or_else(|| self.lanzar(&ruta, medida).inspect_err(|e| eprintln!("lockles: {}: {e}", t("fondo animado", "video wallpaper"))).ok())
             });
             let m = &mut self.monitores[i];
             if m.proyector != proyector {
@@ -490,7 +520,7 @@ impl App {
     fn cuadro_de_video(&mut self, id: u64) -> PostAction {
         let Some(n) = self.proyectores.iter().position(|p| p.id == id) else { return PostAction::Remove };
         if let Err(e) = self.pintar_video(n) {
-            eprintln!("lockles: fondo animado: {e}");
+            eprintln!("lockles: {}: {e}", t("fondo animado", "video wallpaper"));
             let p = self.proyectores.remove(n);
             self.soltar_video(p);
             for i in 0..self.monitores.len() {
@@ -633,9 +663,7 @@ impl App {
             Some(Accion::Usuario(i)) => self.elegir_usuario(i),
             Some(Accion::Sesion(i)) => self.elegir_sesion(i),
             Some(Accion::Energia(que)) => {
-                if let Some(a) = &self.estado.acceso {
-                    (a.energia)(que);
-                }
+                self.estado.acceso.as_ref().map_or(acceso::energia as fn(_), |a| a.energia)(que);
             }
             None => {}
         }
@@ -685,7 +713,40 @@ impl App {
         self.estado.letras.clear();
     }
 
+    /// Se tocó algo. Devuelve si con eso bastaba: había gracia, o los monitores estaban apagados.
+    fn gesto(&mut self) -> bool {
+        self.ultimo_gesto = Instant::now();
+        if self.gracia.take_if(|g| desde_que_arranco() < g.0).is_some() {
+            self.abrir();
+            return true;
+        }
+        self.encender()
+    }
+
+    fn apagar(&mut self) {
+        let Ok(gestor) = self.energia.get() else { return };
+        self.apagados = self.monitores.iter().map(|m| gestor.get_output_power(&m.salida, &self.qh, ())).collect();
+        for m in &self.apagados {
+            m.set_mode(Encendido::Off);
+        }
+    }
+
+    fn encender(&mut self) -> bool {
+        let habia = !self.apagados.is_empty();
+        for m in self.apagados.drain(..) {
+            m.set_mode(Encendido::On);
+            m.destroy();
+        }
+        if habia {
+            self.redibujar();
+        }
+        habia
+    }
+
     fn tecla(&mut self, tecla: KeyEvent, repetida: bool) {
+        if self.gesto() {
+            return;
+        }
         if matches!(self.estado.fase, Fase::Comprobando | Fase::Abriendo) {
             return;
         }
@@ -776,6 +837,7 @@ impl App {
                 }
             }
             Mensaje::Clave(Err(texto)) => {
+                self.estado.intentos = (self.estado.intentos.0 + 1, interfaz::hora_simple(&self.estado.opciones));
                 self.borrar_clave();
                 self.ultima_actividad = Instant::now();
                 self.estado.pasar_a(Fase::Error(texto));
@@ -791,7 +853,7 @@ impl App {
                     self.dibujar(i);
                 }
             }
-            Mensaje::Fondo(nombre, _, Err(e)) => eprintln!("lockles: fondo de {nombre}: {e}"),
+            Mensaje::Fondo(nombre, _, Err(e)) => eprintln!("lockles: {} {nombre}: {e}", t("fondo de", "wallpaper for")),
             Mensaje::Letras(nombres, letras) => {
                 let o = &self.estado.opciones;
                 if nombres == [o.letra_reloj.clone(), o.letra.clone()] {
@@ -814,6 +876,7 @@ impl App {
     }
 
     fn abrir(&mut self) {
+        self.encender();
         if let Some(salir) = self.estado.acceso.as_ref().and_then(|a| a.salir.as_ref()) {
             salir();
             self.quieto = true;
@@ -836,11 +899,20 @@ impl App {
         if self.estado.despierto
             && self.clave.is_empty()
             && matches!(self.estado.fase, Fase::Escribiendo | Fase::Error(_))
-            && self.ultima_actividad.elapsed() > REPOSO
+            && self.ultima_actividad.elapsed() > Duration::from_secs(self.estado.opciones.reposo as u64)
         {
             self.estado.despierto = false;
             self.estado.pasar_a(Fase::Escribiendo);
             cambio = true;
+        }
+        if self.gracia.take_if(|g| desde_que_arranco() >= g.0).is_some() {
+            self.estado.gracia = false;
+            cambio = true;
+        }
+        // En las pruebas los minutos son segundos.
+        let espera = Duration::from_secs(self.estado.opciones.apagar as u64 * if cfg!(feature = "pruebas") { 1 } else { 60 });
+        if !espera.is_zero() && self.estado.acceso.is_none() && self.apagados.is_empty() && self.ultimo_gesto.elapsed() >= espera {
+            self.apagar();
         }
         // La hora se mira cada segundo, y no con una alarma, para que esté bien al volver de suspender.
         let hora = interfaz::hora(&self.estado.opciones);
@@ -963,7 +1035,10 @@ impl SessionLockHandler for App {
     }
 
     fn finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {
-        eprintln!("lockles: el compositor no dejó bloquear (¿ya hay otra pantalla de bloqueo?)");
+        eprintln!(
+            "lockles: {}",
+            t("el compositor no dejó bloquear (¿ya hay otra pantalla de bloqueo?)", "the compositor refused to lock (is another lock screen running?)")
+        );
         self.fin = Some(SALIDA_SIN_BLOQUEO);
     }
 
@@ -1052,7 +1127,7 @@ impl SeatHandler for App {
                 let repetir = Box::new(|app: &mut App, _: &wl_keyboard::WlKeyboard, e: KeyEvent| app.tecla(e, true));
                 match self.asientos.get_keyboard_with_repeat(qh, &asiento, None, self.bucle.clone(), repetir) {
                     Ok(t) => self.teclado = Some(t),
-                    Err(e) => eprintln!("lockles: teclado: {e}"),
+                    Err(e) => eprintln!("lockles: {}: {e}", t("teclado", "keyboard")),
                 }
             }
             Capability::Pointer if self.puntero.is_none() => {
@@ -1133,10 +1208,21 @@ impl PointerHandler for App {
                         self.principal = Some(e.surface.clone());
                         self.redibujar();
                     }
+                    if let Some((_, antes)) = &mut self.gracia {
+                        *antes = Some(donde);
+                    }
                     Event::PointerMoved(donde)
                 }
                 PointerEventKind::Leave { .. } => Event::PointerGone,
                 PointerEventKind::Motion { .. } => {
+                    // Un roce no cuenta para la gracia.
+                    let cerca = match &mut self.gracia {
+                        Some((_, antes)) => antes.get_or_insert(donde).distance(donde) < 6.0,
+                        None => false,
+                    };
+                    if !cerca && self.gesto() && self.fin.is_some() {
+                        return;
+                    }
                     if self.cursor.is_none() {
                         self.poner_cursor(Some(Shape::Default));
                     }
@@ -1145,6 +1231,7 @@ impl PointerHandler for App {
                     }
                     Event::PointerMoved(donde)
                 }
+                PointerEventKind::Press { .. } if self.gesto() => continue,
                 PointerEventKind::Press { button: BTN_LEFT, .. } | PointerEventKind::Release { button: BTN_LEFT, .. } => Event::PointerButton {
                     pos: donde,
                     button: PointerButton::Primary,
@@ -1171,6 +1258,15 @@ impl ProvidesRegistryState for App {
     }
     registry_handlers![OutputState, SeatState];
 }
+
+impl AsMut<SimpleGlobal<ZwlrOutputPowerManagerV1, 1>> for App {
+    fn as_mut(&mut self) -> &mut SimpleGlobal<ZwlrOutputPowerManagerV1, 1> {
+        &mut self.energia
+    }
+}
+
+wayland_client::delegate_noop!(App: ignore ZwlrOutputPowerManagerV1);
+wayland_client::delegate_noop!(App: ignore ZwlrOutputPowerV1);
 
 impl AsMut<SimpleGlobal<wp_viewporter::WpViewporter, 1>> for App {
     fn as_mut(&mut self) -> &mut SimpleGlobal<wp_viewporter::WpViewporter, 1> {

@@ -1,5 +1,6 @@
 //! La misma pantalla, pero para iniciar una sesión en vez de abrir la que ya hay. La usa `loggles`.
 
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
@@ -27,4 +28,17 @@ pub struct Acceso {
     /// sin una sesión detrás, desbloquear dejaría un escritorio vacío.
     /// Sin esto se desbloquea, como lockles: para verla desde una sesión abierta.
     pub salir: Option<Box<dyn Fn()>>,
+}
+
+pub fn energia(que: Energia) {
+    let orden = match que {
+        Energia::Suspender => "suspend",
+        Energia::Reiniciar => "reboot",
+        Energia::Apagar => "poweroff",
+    };
+    match Command::new("systemctl").arg(orden).stdin(Stdio::null()).spawn() {
+        // Que no quede sin recoger.
+        Ok(mut p) => drop(std::thread::spawn(move || p.wait())),
+        Err(e) => eprintln!("lockles: systemctl {orden}: {e}"),
+    }
 }

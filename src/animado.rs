@@ -17,6 +17,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use crate::idioma::t;
 use std::sync::Arc;
 
 const TEXTURAS: usize = 3;
@@ -39,11 +40,11 @@ pub struct Proyector {
 impl Proyector {
     /// Hay que llamarlo desde el hilo principal: papples muere con el hilo que lo lanza.
     pub fn nuevo(id: u64, ruta: &Path, medida: (u32, u32)) -> Result<Self, String> {
-        let papples = buscar_papples().ok_or("papples no está instalado")?;
+        let papples = buscar_papples().ok_or(t("papples no está instalado", "papples is not installed"))?;
         let (enchufe, suyo) = UnixStream::pair().map_err(|e| e.to_string())?;
         enchufe.set_nonblocking(true).map_err(|e| e.to_string())?;
         let mut orden = Command::new(papples);
-        orden.arg("--cuadros").arg(ruta).args([medida.0.to_string(), medida.1.to_string(), DESDE.to_string()]);
+        orden.arg("--frames").arg(ruta).args([medida.0.to_string(), medida.1.to_string(), DESDE.to_string()]);
         orden.stdin(Stdio::from(OwnedFd::from(suyo))).stdout(Stdio::null());
         // SAFETY: las dos llamadas se pueden hacer entre fork y exec. Que no herede nada más, sobre todo el
         // cerrojo de `unico`: si sobreviviera a esta pantalla, impediría volver a bloquear.
@@ -71,11 +72,11 @@ impl Proyector {
         let mut datos = [0u8; 64];
         loop {
             match self.enchufe.read(&mut datos) {
-                Ok(0) => return Err("papples terminó".into()),
+                Ok(0) => return Err(t("papples terminó", "papples ended").into()),
                 Ok(n) => {
                     for &i in &datos[..n] {
                         if i as usize >= TEXTURAS {
-                            return Err("papples mandó algo que no se entiende".into());
+                            return Err(t("papples mandó algo que no se entiende", "papples sent something unexpected").into());
                         }
                         // La que estaba delante se devuelve: su cuadro ya se dibujó.
                         if let Some(vieja) = self.delante.replace(i) {
@@ -101,7 +102,7 @@ impl Proyector {
             Err(e) => return Err(e.to_string()),
         };
         if leido == 0 {
-            return Err("papples terminó sin mandar nada".into());
+            return Err(t("papples terminó sin mandar nada", "papples ended without sending anything").into());
         }
         let archivos: Vec<OwnedFd> = aparte
             .drain()
@@ -110,7 +111,7 @@ impl Proyector {
             .collect();
         let numero = |i: usize| u32::from_ne_bytes(datos[i..i + 4].try_into().unwrap());
         if leido != CABECERA || archivos.len() != TEXTURAS || &datos[..4] != b"TEL1" || (numero(4), numero(8)) != self.medida {
-            return Err("papples es de otra versión".into());
+            return Err(t("papples es de otra versión", "papples is a different version").into());
         }
         let modificador = u64::from_ne_bytes(datos[16..24].try_into().unwrap());
         for (i, archivo) in archivos.iter().enumerate() {
@@ -274,7 +275,7 @@ impl Acabado {
     pub fn pintar(&mut self, p: &Programas, cuadro: glow::Texture, a: Ajuste) -> Result<(), String> {
         let gl = self.gl.clone();
         let (reposo, escribiendo) = fondo::brillos(a);
-        let desenfocado = (a.desenfocar != Desenfocar::Nunca).then(|| desenfoque::plan(fondo::sigma(a.desenfoque, self.medida.1)));
+        let desenfocado = (a.desenfocar != Desenfocar::Nunca).then(|| desenfoque::plan(fondo::sigma(a.desenfoque, self.medida.0.min(self.medida.1))));
         // SAFETY: contexto activo. El pintor de egui fija todo su estado antes de dibujar.
         unsafe {
             for que in [glow::BLEND, glow::SCISSOR_TEST, glow::DEPTH_TEST, glow::CULL_FACE, glow::STENCIL_TEST] {
@@ -316,7 +317,7 @@ impl Acabado {
                 }
                 self.chicas = Some((d, [textura(&gl, glow::RGBA16F, medida)?, textura(&gl, glow::RGBA16F, medida)?]));
             }
-            let Some((_, [a, b])) = self.chicas else { return Err("sin texturas".into()) };
+            let Some((_, [a, b])) = self.chicas else { return Err(t("sin texturas", "no textures").into()) };
             gl.use_program(Some(p.reducir));
             gl.uniform_1_i32(gl.get_uniform_location(p.reducir, "d").as_ref(), d as i32);
             paso(&gl, cuadro, a, medida)?;
@@ -356,7 +357,7 @@ unsafe fn paso(gl: &glow::Context, origen: glow::Texture, destino: glow::Texture
         gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(destino), 0);
         if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            return Err("la tarjeta no puede pintar en esta textura".into());
+            return Err(t("la tarjeta no puede pintar en esta textura", "the GPU cannot draw on this texture").into());
         }
         gl.viewport(0, 0, medida.0 as i32, medida.1 as i32);
         gl.bind_texture(glow::TEXTURE_2D, Some(origen));
