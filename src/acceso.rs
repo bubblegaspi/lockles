@@ -23,6 +23,8 @@ pub struct Acceso {
     pub entrar: Entrar,
     /// Al elegir otro usuario, la sesión que usó la última vez.
     pub ultima: Box<dyn Fn(usize) -> usize>,
+    /// Al elegir otro usuario, antes de leer de nuevo el tema: para pasar a los suyos con `tema::mudar`.
+    pub al_elegir: Box<dyn Fn(usize)>,
     pub energia: fn(Energia),
     /// Ya se entró y la pantalla terminó de irse. Queda el fondo a la vista hasta que se cierre el compositor:
     /// sin una sesión detrás, desbloquear dejaría un escritorio vacío.

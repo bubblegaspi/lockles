@@ -3,9 +3,19 @@
 use egui::Color32;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
+static OTRA: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// De quién son el tema, los fondos y las opciones.
 pub fn casa() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+    let otra = OTRA.read().unwrap_or_else(|e| e.into_inner()).clone();
+    otra.unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()))
+}
+
+/// Desde ahora, los de otra casa: al iniciar sesión, los de la persona elegida.
+pub fn mudar(casa: PathBuf) {
+    *OTRA.write().unwrap_or_else(|e| e.into_inner()) = Some(casa);
 }
 
 #[derive(Clone, Copy, PartialEq)]

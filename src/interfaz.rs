@@ -320,8 +320,7 @@ fn saludo(e: &Estado) -> String {
         _ => t("Buenas noches", "Good evening"),
     };
     let nombre = match (&e.acceso, o.nombre.trim()) {
-        // El nombre elegido es el de quien puso las opciones: con más usuarios no sirve para todos.
-        (Some(a), propio) if propio.is_empty() || a.usuarios.len() > 1 => a.usuarios.get(a.usuario).cloned().unwrap_or_default(),
+        (Some(a), "") => a.usuarios.get(a.usuario).cloned().unwrap_or_default(),
         (_, "") => usuario(),
         (_, propio) => propio.to_owned(),
     };

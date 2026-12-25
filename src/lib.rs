@@ -26,6 +26,9 @@ use std::time::{Duration, Instant};
 /// El compositor no dejó bloquear: volver a intentarlo no sirve.
 pub const SALIDA_SIN_BLOQUEO: i32 = 3;
 
+/// Cambia cuando cambia algo de lo que se ve en la pantalla (ver `build.rs`).
+pub const HUELLA: &str = env!("LOCKLES_HUELLA");
+
 /// Tras una caída, lo que no hace falta para bloquear se deja fuera.
 pub const SIN_VIDEO: &str = "LOCKLES_SIN_VIDEO";
 

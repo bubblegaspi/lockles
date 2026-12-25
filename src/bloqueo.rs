@@ -43,7 +43,6 @@ use wayland_protocols_wlr::output_power_management::v1::client::zwlr_output_powe
 use wayland_protocols_wlr::output_power_management::v1::client::zwlr_output_power_v1::{Mode as Encendido, ZwlrOutputPowerV1};
 use zeroize::Zeroizing;
 
-/// Sin tocar nada durante este tiempo, el campo de contraseña se esconde.
 /// Si un monitor no pide otro cuadro en este tiempo, está apagado: el vídeo se pausa.
 const APAGADO: Duration = Duration::from_millis(700);
 /// Reservado de una vez: si la cadena creciera, quedarían copias de la contraseña en memoria.
@@ -680,8 +679,10 @@ impl App {
         let Some(a) = self.estado.acceso.as_mut().filter(|a| i < a.usuarios.len()) else { return };
         if a.usuario != i {
             (a.usuario, a.sesion) = (i, (a.ultima)(i));
+            (a.al_elegir)(i);
             self.borrar_clave();
             self.estado.pasar_a(Fase::Escribiendo);
+            return self.releer();
         }
         self.redibujar();
     }

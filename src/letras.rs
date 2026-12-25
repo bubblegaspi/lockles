@@ -29,7 +29,7 @@ impl Letras {
 fn abrir(familia: &str, grosor: &str) -> Option<Arc<FontData>> {
     // En un patrón de fontconfig estos signos separan cosas.
     let limpia: String = familia.chars().flat_map(|c| if "\\-:,".contains(c) { vec!['\\', c] } else { vec![c] }).collect();
-    let r = Command::new("fc-match").args(["-f", "%{family}\n%{file}\n%{index}", &format!("{limpia}:{grosor}")]).output().ok()?;
+    let r = Command::new("fc-match").env("HOME", crate::tema::casa()).args(["-f", "%{family}\n%{file}\n%{index}", &format!("{limpia}:{grosor}")]).output().ok()?;
     let r = String::from_utf8_lossy(&r.stdout).into_owned();
     let mut lineas = r.lines();
     let (hallada, ruta, indice) = (lineas.next()?, lineas.next()?, lineas.next().unwrap_or("0"));

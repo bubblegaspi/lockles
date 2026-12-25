@@ -44,6 +44,11 @@ fn main() -> ExitCode {
         // Lo que ejecuta `vigilar`.
         Some("--screen") => pantalla(None, argumentos.get(1).is_some_and(|a| a == "idle")),
         Some("--test") => pantalla(segundos(10.0).map(Duration::from_secs_f32), false),
+        // Para que loggles compare la suya.
+        Some("--build") => {
+            println!("{}", lockles::HUELLA);
+            ExitCode::SUCCESS
+        }
         Some("help" | "--help" | "-h") => {
             println!("{}", texto_de_ayuda());
             ExitCode::SUCCESS
