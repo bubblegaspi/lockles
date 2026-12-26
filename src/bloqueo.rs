@@ -13,7 +13,7 @@ use crate::letras::Letras;
 use crate::musica::{self, LADO_CARATULA, Novedad};
 use crate::opciones::Opciones;
 use crate::piezas::{self, Que};
-use crate::{SALIDA_SIN_BLOQUEO, SIN_VIDEO, pam, tema, vigia};
+use crate::{SALIDA_SIN_BLOQUEO, SIN_VIDEO, pam, paralaje, tema, vigia};
 use egui::{Event, PointerButton, Pos2, RawInput, Rect, Vec2, pos2};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
 use smithay_client_toolkit::output::{OutputHandler, OutputInfo, OutputState};
@@ -48,6 +48,9 @@ const APAGADO: Duration = Duration::from_millis(700);
 /// Reservado de una vez: si la cadena creciera, quedarían copias de la contraseña en memoria.
 const LARGO_CLAVE: usize = 512;
 
+/// La imagen, sus ajustes y lo que tiene que medir.
+type Pedido = (PathBuf, Ajuste, (u32, u32));
+
 struct Monitor {
     salida: wl_output::WlOutput,
     nombre: String,
@@ -58,7 +61,7 @@ struct Monitor {
     real: (u32, u32),
     fondo: Option<Fondo>,
     /// De qué imagen y con qué ajustes es el fondo pedido.
-    pedido: Option<(PathBuf, Ajuste)>,
+    pedido: Option<Pedido>,
     gl: Option<Dibujo>,
     esperando_cuadro: bool,
     ultimo_cuadro: Instant,
@@ -78,7 +81,7 @@ struct Dibujo {
 
 enum Mensaje {
     Clave(Result<(), String>),
-    Fondo(String, (PathBuf, Ajuste), Result<Fondo, String>),
+    Fondo(String, Pedido, Result<Fondo, String>),
     /// Las tipografías elegidas, y los nombres con los que se pidieron.
     Letras([String; 2], Letras),
     /// Una con los signos que faltaban.
@@ -316,6 +319,7 @@ fn leer_opciones(acceso: Option<&Acceso>) -> Opciones {
     let mut o = Opciones::leer();
     if let Some(a) = acceso {
         piezas::para_entrar(&mut o.piezas, a.usuarios.len() > 1);
+        o.para_entrar();
     }
     o
 }
@@ -364,14 +368,15 @@ impl App {
         let m = &mut self.monitores[i];
         let ajuste = (&self.estado.opciones).into();
         let Some(ruta) = self.estado.opciones.fondo(&self.fondos, &m.nombre) else { return };
-        let (ancho, alto) = m.real;
-        m.pedido = Some((ruta.clone(), ajuste));
+        let medida = self.estado.opciones.medida_del_fondo(m.real);
+        let (ancho, alto) = medida;
+        m.pedido = Some((ruta.clone(), ajuste, medida));
         m.fondo = fondo::guardado(&ruta, ancho, alto, ajuste);
         if m.fondo.is_none() {
             let (nombre, enviar) = (m.nombre.clone(), self.mensajes.clone());
             std::thread::spawn(move || {
                 let listo = fondo::preparar(&ruta, ancho, alto, ajuste);
-                let _ = enviar.send(Mensaje::Fondo(nombre, (ruta, ajuste), listo));
+                let _ = enviar.send(Mensaje::Fondo(nombre, (ruta, ajuste, medida), listo));
             });
         }
     }
@@ -388,10 +393,17 @@ impl App {
         // Xbgr8888 en memoria es R, G, B, x: se copia tal cual. Si no está, se cambia el orden.
         let directo = self.shm.formats().contains(&wl_shm::Format::Xbgr8888);
         match &m.fondo {
-            Some(f) if directo => destino.copy_from_slice(&f.nitido),
             Some(f) => {
-                for (d, o) in destino.chunks_exact_mut(4).zip(f.nitido.chunks_exact(4)) {
-                    d.copy_from_slice(&[o[2], o[1], o[0], 255]);
+                // Si le sobra para el paralaje, la parte del centro.
+                let (x, y) = paralaje::centro(m.real, (f.ancho, f.alto));
+                let filas = f.nitido.chunks_exact(f.ancho as usize * 4).skip(y as usize);
+                for (d, o) in destino.chunks_exact_mut(ancho as usize * 4).zip(filas) {
+                    let o = &o[x as usize * 4..][..d.len()];
+                    if directo {
+                        d.copy_from_slice(o);
+                    } else {
+                        d.chunks_exact_mut(4).zip(o.chunks_exact(4)).for_each(|(d, o)| d.copy_from_slice(&[o[2], o[1], o[0], 255]));
+                    }
                 }
             }
             None => destino.chunks_exact_mut(4).for_each(|d| d.copy_from_slice(&[13, 13, 13, 255])),
@@ -480,7 +492,7 @@ impl App {
         for i in 0..self.monitores.len() {
             let m = &self.monitores[i];
             let ruta = self.estado.opciones.video(&self.fondos, &self.videos, &m.nombre).filter(|_| m.gl.is_some());
-            let medida = m.real;
+            let medida = self.estado.opciones.medida_del_fondo(m.real);
             let proyector = ruta.and_then(|ruta| {
                 let ya = self.proyectores.iter().find(|p| p.ruta == ruta && p.medida == medida).map(|p| p.id);
                 ya.or_else(|| self.lanzar(&ruta, medida).inspect_err(|e| eprintln!("lockles: {}: {e}", t("fondo animado", "video wallpaper"))).ok())
@@ -551,7 +563,8 @@ impl App {
         for i in 0..self.monitores.len() {
             let m = &mut self.monitores[i];
             let (Some(d), true) = (&mut m.gl, m.proyector == Some(id)) else { continue };
-            if d.animado.as_ref().is_none_or(|a| a.de != id || a.medida() != m.real) {
+            let medida = self.estado.opciones.medida_del_fondo(m.real);
+            if d.animado.as_ref().is_none_or(|a| a.de != id || a.medida() != medida) {
                 // El de antes termina de irse; otro cuadro llegará.
                 if d.texturas.video.is_some() && d.vista.video() > 0.0 && !d.texturas.video_visible {
                     continue;
@@ -559,7 +572,7 @@ impl App {
                 if let Some(viejas) = d.texturas.video.take() {
                     viejas.into_iter().for_each(|t| d.lienzo.pintor.free_texture(t));
                 }
-                let a = Acabado::nuevo(suyo.clone(), id, m.real)?;
+                let a = Acabado::nuevo(suyo.clone(), id, medida)?;
                 d.texturas.video = Some(a.salidas.map(|t| d.lienzo.pintor.register_native_texture(t)));
                 d.animado = Some(a);
             }
@@ -848,7 +861,7 @@ impl App {
             Mensaje::Fondo(nombre, pedido, Ok(f)) => {
                 self.marca("fondo preparado");
                 // Si mientras tanto cambió el tema otra vez, este ya no sirve.
-                let es = |m: &Monitor| m.nombre == nombre && m.real == (f.ancho, f.alto) && m.pedido.as_ref() == Some(&pedido);
+                let es = |m: &Monitor| m.nombre == nombre && m.pedido.as_ref() == Some(&pedido);
                 if let Some(i) = self.monitores.iter().position(es) {
                     self.monitores[i].fondo = Some(f);
                     self.subir_fondo(i, true);
@@ -951,7 +964,7 @@ impl App {
         (self.fondos, self.videos) = (tema::fondos(), tema::videos());
         for i in 0..self.monitores.len() {
             let m = &self.monitores[i];
-            let pedido = self.estado.opciones.fondo(&self.fondos, &m.nombre).map(|r| (r, Ajuste::from(&self.estado.opciones)));
+            let pedido = self.estado.opciones.fondo(&self.fondos, &m.nombre).map(|r| (r, Ajuste::from(&self.estado.opciones), self.estado.opciones.medida_del_fondo(m.real)));
             if m.real.0 > 0 && pedido.is_some() && pedido != m.pedido {
                 self.pedir_fondo(i);
                 self.subir_fondo(i, true);
@@ -1230,6 +1243,11 @@ impl PointerHandler for App {
                     }
                     if self.estado.despierto {
                         self.ultima_actividad = Instant::now();
+                    }
+                    // Solo al moverlo: al bloquear, el fondo se queda quieto.
+                    let m = &mut self.monitores[i];
+                    if let Some(d) = &mut m.gl {
+                        d.vista.raton(pos2(donde.x / m.logica.0 as f32, donde.y / m.logica.1 as f32), &self.estado.opciones);
                     }
                     Event::PointerMoved(donde)
                 }

@@ -12,6 +12,8 @@ Pantalla de bloqueo para Wayland que bloquea al instante, sea cual sea el fondo,
 - **Fondos animados** (opcional, con [papples](https://github.com/bubblegaspi/papples)). El vídeo se decodifica en otro
   proceso: si falla, queda la imagen.
 - **Opcional:** unos segundos de gracia si se bloqueó sola, apagar los monitores al rato, intentos fallidos y botones de energía.
+- **Paralaje** (opcional): el fondo se mueve un poco al contrario que el ratón. Se elige cuánto, cuánto tarda y si también
+  se usa en la pantalla de inicio de sesión de loggles.
 - **Desenfoque** siempre, nunca o solo al escribir, con transiciones suaves.
 - **Segura ante fallos:** si la pantalla se cae, la sesión sigue bloqueada y vuelve a aparecer.
 
@@ -81,6 +83,7 @@ También toma lo que publiquen otros programas, si existe. Todo es opcional:
 | `src/interfaz.rs`, `src/piezas.rs` | lo que se ve: los elementos, sus zonas y los diseños |
 | `src/fondo.rs`, `src/desenfoque.rs` | fondos preparados, en `~/.cache/lockles` |
 | `src/gl.rs`, `src/sombras.rs` | EGL, texturas y sombras difuminadas en la tarjeta |
+| `src/paralaje.rs` | cuánto se mueve el fondo con el ratón |
 | `src/animado.rs` | fondos animados, con los cuadros que entrega papples |
 | `src/pam.rs` | comprobar la contraseña |
 | `src/tema.rs`, `src/vigia.rs` | tema y opciones, y sus cambios con la pantalla ya bloqueada |

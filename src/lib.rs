@@ -12,6 +12,7 @@ mod letras;
 mod musica;
 pub mod opciones;
 mod pam;
+mod paralaje;
 pub mod piezas;
 mod sombras;
 pub mod tema;
@@ -107,6 +108,7 @@ pub fn preparar() -> ExitCode {
             return true;
         };
         let ajuste = (&opciones).into();
+        let (ancho, alto) = opciones.medida_del_fondo((ancho, alto));
         if fondo::guardado(&ruta, ancho, alto, ajuste).is_some() {
             println!("{nombre}: {}, {}", t("ya estaba listo", "already prepared"), ruta.display());
             return true;

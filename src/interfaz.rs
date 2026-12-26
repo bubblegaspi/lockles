@@ -3,6 +3,7 @@
 use crate::musica::Cancion;
 use crate::acceso::{Acceso, Energia};
 use crate::letras::Letras;
+use crate::paralaje::Paralaje;
 use crate::opciones::{Desenfocar, Forma, FormatoFecha, Opciones};
 use crate::piezas::{Pieza, Que, Tono, Zona};
 use crate::sombras::Sombras;
@@ -84,6 +85,7 @@ pub struct Vista {
     /// 1 en el monitor donde se escribe; al cambiar de monitor se funde uno mientras aparece el otro.
     foco: f32,
     video: f32,
+    paralaje: Paralaje,
     ultimo: Instant,
     despierta: f32,
     puntos: f32,
@@ -344,6 +346,7 @@ impl Vista {
             nacida: t,
             foco: 0.0,
             video: 0.0,
+            paralaje: Paralaje::default(),
             ultimo: t,
             despierta: 0.0,
             puntos: 0.0,
@@ -366,6 +369,13 @@ impl Vista {
     /// Cuánto se ve del fondo animado, de 0 a 1.
     pub fn video(&self) -> f32 {
         self.video
+    }
+
+    /// El ratón se movió por este monitor. `donde` va de 0 a 1 en cada dirección.
+    pub fn raton(&mut self, donde: Pos2, o: &Opciones) {
+        if o.paralaje > 0 {
+            self.paralaje.seguir(donde, o.paralaje_dura, Instant::now());
+        }
     }
 
     /// Devuelve la memoria de la tarjeta.
@@ -411,7 +421,8 @@ impl Vista {
         let visible = entrada * salida;
 
         // ---- fondo
-        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let (uv, se_mueve) = self.paralaje.parte(todo.size() * ui.ctx().pixels_per_point(), e.opciones.paralaje, t);
+        sigue |= se_mueve;
         let llegada = tex.tarde.map_or(1.0, |d| suave((t - d).as_secs_f32() / 0.7));
         sigue |= llegada < 1.0;
         p.rect_filled(todo, 0.0, Color32::from_rgb(12, 13, 16));

@@ -5,7 +5,7 @@ use crate::interfaz::{self, Accion, Estado, Fase, Texturas, Vista};
 use crate::musica::Cancion;
 use crate::letras::{self, Letras};
 use crate::idioma::t;
-use crate::opciones::{ANCHOS, APAGADOS, Desenfocar, Forma, FormatoFecha, GRACIAS, MARGENES, Opciones, REPOSOS};
+use crate::opciones::{ANCHOS, APAGADOS, Desenfocar, Forma, FormatoFecha, GRACIAS, MARGENES, Opciones, PARALAJE_DURA, PARALAJES, REPOSOS};
 use crate::piezas::{self, OPACIDADES, Que, TAMANOS, TONOS, Tono, Zona};
 use crate::{bloqueo, tema};
 use eframe::egui::{
@@ -18,6 +18,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
 const ALTO_PREVIA: u32 = 1080;
+/// Donde lo deja su instalador.
+const LOGGLES: &str = "/usr/local/lib/loggles/loggles";
 const SEGUIDO: std::time::Duration = std::time::Duration::from_millis(700);
 
 struct Pedido {
@@ -542,6 +544,19 @@ impl Ventana {
             ui.add_enabled_ui(si, |ui| deslizador(ui, t("Intensidad", "Strength"), &mut o.desenfoque, 0..=100, " %"));
             deslizador(ui, t("Brillo", "Brightness"), &mut o.brillo, 20..=100, " %");
         });
+        tarjeta(ui, |ui| {
+            deslizador(ui, t("Moverse con el ratón", "Move with the mouse"), &mut o.paralaje, PARALAJES, " %");
+            nota(ui, t("El fondo se desplaza un poco al contrario. Pruébalo en la vista previa.", "The wallpaper shifts slightly the other way. Try it on the preview."));
+            ui.add_enabled_ui(o.paralaje > 0, |ui| {
+                fila(ui, t("Tarda", "Takes"), |ui| {
+                    ui.spacing_mut().slider_width = 120.0;
+                    ui.add(Slider::new(&mut o.paralaje_dura, PARALAJE_DURA).step_by(0.1).fixed_decimals(1).suffix(" s"));
+                });
+                if Path::new(LOGGLES).exists() {
+                    marcar(ui, t("También al iniciar sesión", "On the login screen too"), &mut o.paralaje_inicio);
+                }
+            });
+        });
     }
 
     fn previa(&mut self, ui: &mut Ui) {
@@ -573,6 +588,9 @@ impl Ventana {
         let marco = Rect::from_min_size(libre.min + vec2((libre.width() - medida.x) / 2.0, 0.0), medida);
         let mut dentro = ui.new_child(UiBuilder::new().max_rect(marco).id_salt("previa"));
         dentro.set_clip_rect(marco);
+        if let Some(raton) = ui.input(|i| i.pointer.hover_pos()).filter(|r| marco.contains(*r)) {
+            self.vista.raton(((raton - marco.min) / marco.size()).to_pos2(), &self.opciones);
+        }
         let r = self.vista.pintar(&mut dentro, &self.estado, true, &self.texturas);
         self.mover(ui, marco);
         if r.accion == Some(Accion::Despertar) && self.arrastre.is_none() {

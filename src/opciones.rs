@@ -2,6 +2,7 @@
 
 use crate::piezas::{self, Pieza, Que, Zona};
 use crate::tema::{self, casa};
+use crate::paralaje;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -39,6 +40,12 @@ pub struct Opciones {
     pub fondos: BTreeMap<String, PathBuf>,
     /// Si el fondo es un vídeo, que se mueva.
     pub animado: bool,
+    /// Cuánto se mueve el fondo al contrario que el ratón, en % del monitor. 0: nada.
+    pub paralaje: u32,
+    /// Segundos que tarda en alcanzarlo.
+    pub paralaje_dura: f32,
+    /// También al iniciar sesión, con loggles.
+    pub paralaje_inicio: bool,
 
     /// Siempre están todos los elementos; el orden es el de apilarlos.
     pub piezas: Vec<Pieza>,
@@ -83,6 +90,8 @@ pub const MARGENES: std::ops::RangeInclusive<u32> = 16..=240;
 pub const REPOSOS: std::ops::RangeInclusive<u32> = 3..=60;
 pub const GRACIAS: std::ops::RangeInclusive<u32> = 0..=30;
 pub const APAGADOS: std::ops::RangeInclusive<u32> = 0..=60;
+pub const PARALAJES: std::ops::RangeInclusive<u32> = 0..=20;
+pub const PARALAJE_DURA: std::ops::RangeInclusive<f32> = 0.1..=3.0;
 pub const ANCHOS: std::ops::RangeInclusive<u32> = 240..=700;
 
 impl Default for Opciones {
@@ -93,6 +102,9 @@ impl Default for Opciones {
             brillo: 88,
             fondos: BTreeMap::new(),
             animado: true,
+            paralaje: 0,
+            paralaje_dura: 0.4,
+            paralaje_inicio: false,
             piezas: piezas::iniciales(),
             margen: 64,
             letra_reloj: String::new(),
@@ -163,6 +175,13 @@ impl Opciones {
                 "desenfoque" => o.desenfoque = numero(o.desenfoque, 0, 100),
                 "brillo" => o.brillo = numero(o.brillo, 20, 100),
                 "animado" => o.animado = si(o.animado),
+                "paralaje" => o.paralaje = numero(o.paralaje, *PARALAJES.start(), *PARALAJES.end()),
+                "paralaje-duracion" => {
+                    if let Some(n) = valor.parse::<f32>().ok().filter(|n| n.is_finite()) {
+                        o.paralaje_dura = n.clamp(*PARALAJE_DURA.start(), *PARALAJE_DURA.end());
+                    }
+                }
+                "paralaje-inicio" => o.paralaje_inicio = si(o.paralaje_inicio),
                 "margen" => o.margen = numero(o.margen, *MARGENES.start(), *MARGENES.end()),
                 "letra" => o.letra = valor.into(),
                 "letra-reloj" => o.letra_reloj = valor.into(),
@@ -227,7 +246,10 @@ impl Opciones {
              # nunca, al-escribir, siempre\ndesenfocar = {}\n\
              # 0 a 100\ndesenfoque = {}\n\
              # 20 a 100\nbrillo = {}\n\
-             # si, no: los fondos que son un vídeo se mueven\nanimado = {}\n\n\
+             # si, no: los fondos que son un vídeo se mueven\nanimado = {}\n\
+             # Cuánto se mueve el fondo al contrario que el ratón, 0 a 20 (% del monitor; 0: nada)\nparalaje = {}\n\
+             # Segundos que tarda en alcanzarlo, 0.1 a 3\nparalaje-duracion = {}\n\
+             # si, no: también en la pantalla de inicio de sesión, con loggles\nparalaje-inicio = {}\n\n\
              # Elementos, en el orden en que se apilan: si/no, arriba/medio/abajo, izquierda/centro/derecha,\n\
              # tamaño (50 a 250), color (tema, acento, blanco, negro, #rrggbb), opacidad (80%) y monitores (todos, activo).\n\
              # «junto» lo pone en la misma línea que el anterior.\n",
@@ -239,6 +261,9 @@ impl Opciones {
             self.desenfoque,
             self.brillo,
             si(self.animado),
+            self.paralaje,
+            self.paralaje_dura,
+            si(self.paralaje_inicio),
         );
         for p in &self.piezas {
             let nombre = piezas::TODAS.iter().find(|t| t.0 == p.que).map_or("", |t| t.1);
@@ -296,6 +321,18 @@ impl Opciones {
         std::fs::rename(temporal, destino)
     }
 
+    /// Las que valen al iniciar sesión.
+    pub fn para_entrar(&mut self) {
+        if !self.paralaje_inicio {
+            self.paralaje = 0;
+        }
+    }
+
+    /// Lo que tiene que medir el fondo de un monitor de `real` píxeles.
+    pub fn medida_del_fondo(&self, real: (u32, u32)) -> (u32, u32) {
+        paralaje::medida(real, self.paralaje)
+    }
+
     pub fn pieza(&self, que: Que) -> &Pieza {
         self.piezas.iter().find(|p| p.que == que).expect("siempre están todas")
     }
@@ -331,6 +368,9 @@ mod pruebas {
             desenfoque: 12,
             brillo: 70,
             animado: false,
+            paralaje: 3,
+            paralaje_dura: 1.5,
+            paralaje_inicio: true,
             margen: 100,
             letra: "DejaVu Serif".into(),
             fecha: FormatoFecha::Corta,
@@ -371,7 +411,16 @@ mod pruebas {
 
     #[test]
     fn lo_raro_no_rompe() {
-        let o = Opciones::de_texto("brillo = 5\ndesenfoque = mucho\nclima=quizas\nsuelta\nfondo.DP-3 = tema\n");
-        assert_eq!(o, Opciones { brillo: 20, ..Default::default() });
+        let o = Opciones::de_texto("brillo = 5\ndesenfoque = mucho\nclima=quizas\nsuelta\nfondo.DP-3 = tema\nparalaje = 90\nparalaje-duracion = NaN\n");
+        assert_eq!(o, Opciones { brillo: 20, paralaje: 20, ..Default::default() });
+    }
+
+    #[test]
+    fn el_paralaje_al_entrar_se_pide_aparte() {
+        for (inicio, queda) in [("no", 0), ("si", 4)] {
+            let mut o = Opciones::de_texto(&format!("paralaje = 4\nparalaje-inicio = {inicio}\n"));
+            o.para_entrar();
+            assert_eq!(o.paralaje, queda);
+        }
     }
 }
