@@ -6,7 +6,7 @@
 use crate::acceso::{self, Acceso};
 use crate::animado::{Acabado, Programas, Proyector};
 use crate::fondo::{self, Ajuste, Fondo};
-use crate::gl::{Gl, Lienzo};
+use crate::gl::{self, Gl, Lienzo};
 use crate::idioma::t;
 use crate::interfaz::{self, Accion, Estado, Fase, Texturas, Vista};
 use crate::letras::Letras;
@@ -298,6 +298,7 @@ pub fn bloquear(probar: Option<Duration>, sola: bool, acceso: Option<Acceso>) ->
             eprintln!("lockles: {}: {e}", t("se perdió la conexión con el compositor", "lost the connection to the compositor"));
             return SALIDA_SIN_BLOQUEO;
         }
+        gl::atender_cola(&app.conexion);
         app.arrancar_gl();
     }
     app.fin.unwrap_or(0)
